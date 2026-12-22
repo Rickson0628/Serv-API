@@ -411,16 +411,36 @@ async function resendSignupVerificationCode(req, res) {
 
 async function login(req, res) {
   try {
+     if(!isValidBody(req.body)){
+      return res.status(400).json({
+        message: "Invalid request body.",
+      });
+    }
+   
     const { email, password, role } = req.body;
 
-    if (!["customer", "provider"].includes(role)) {
+    if (!isValidRole(role)) {
       return res.status(400).json({
         message: "Invalid account type.",
       });
     }
 
+    if(!isValidLoginPassword(password)){
+      return res.status(400).json({
+        message: "Invalid password.",
+      });
+    }
+
+    if(!isValidEmail(email)){
+      return res.status(400).json({
+        message: "Invalid email address.",
+      });
+    }
+    const normalizedEmail = normalizeEmail(email)
+
+
     const currentUser = await User.findOne({
-      email,
+      email: normalizedEmail,
       role,
     });
 
