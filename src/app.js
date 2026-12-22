@@ -30,11 +30,25 @@ app.use(async (req, res, next) => {
     });
   }
 });
+
+app.use("/api/auth/login", (req, res, next) => {
+  console.log("Express IP:", req.ip);
+  console.log("Forwarded IP:", req.get("x-forwarded-for"));
+  console.log("Real IP:", req.get("x-real-ip"));
+
+  next();
+});
+
 app.use("/api/providers", providerRoutes);
 app.use("/api/auth", authRoutes);
+
+
 
 app.get("/", (req, res) => {
   res.send("Hello World");
 });
+
+
+
 
 module.exports = app;

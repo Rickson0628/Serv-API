@@ -16,22 +16,34 @@ const {
   logout,
 } = require("../controllers/authController");
 
+const {
+   loginRateLimit,
+   loginIpRateLimit,
+   signupIpRateLimit,
+   resendVerificationLimit,
+   forgotPasswordLimit,
+   verifySignupCodeRateLimit,
+   verifyResetCodeRateLimit,
+   resendResetCodeRateLimit,
+   completePasswordResetRateLimit,
+} = require("../middleware/rateLimitMiddleware");
+
 // Signup
-router.post("/signup", startSignup);
-router.post("/verify-email", verifySignupEmail);
-router.post("/resend-verification", resendSignupVerificationCode);
+router.post("/signup", signupIpRateLimit,startSignup);
+router.post("/verify-email", verifySignupCodeRateLimit, verifySignupEmail);
+router.post("/resend-verification", resendVerificationLimit, resendSignupVerificationCode);
 
 // Login
-router.post("/login", login);
+router.post("/login", loginIpRateLimit, loginRateLimit, login);
 
 //Logout
 router.post('/logout', logout )
 
 // Password reset
-router.post("/forgot-password", forgotPassword);
-router.post("/verify-reset-code", verifyPasswordResetCode);
-router.post("/resend-reset-code", resendPasswordResetCode);
-router.patch("/reset-password", resetPassword);
+router.post("/forgot-password",forgotPasswordLimit, forgotPassword);
+router.post("/verify-reset-code", verifyResetCodeRateLimit,verifyPasswordResetCode);
+router.post("/resend-reset-code", resendResetCodeRateLimit,resendPasswordResetCode);
+router.patch("/reset-password", completePasswordResetRateLimit, resetPassword);
 
 // Get current logged-in user
 router.get("/me", authMiddleware, getCurrentUser);
