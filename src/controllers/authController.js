@@ -14,6 +14,7 @@ const {
   isValidEmail,
   isValidPassword,
   isValidLoginPassword,
+  isValidVerificationCode,
   isValidRole,
   normalizeEmail,
 } = require("../utils/validators");
@@ -73,7 +74,6 @@ async function issuePasswordResetCode(user) {
 
 // Start signup and send verification code
 
-
 async function startSignup(req, res) {
   try {
     if (!isValidBody(req.body)) {
@@ -82,11 +82,13 @@ async function startSignup(req, res) {
       });
     }
 
-    const { firstName, lastName, email, password, role, agreeToTerms } = req.body;
+    const { firstName, lastName, email, password, role, agreeToTerms } =
+      req.body;
 
     if (!isValidName(firstName) || !isValidName(lastName)) {
       return res.status(400).json({
-        message: "Valid first and last names are required (max 50 characters each).",
+        message:
+          "Valid first and last names are required (max 50 characters each).",
       });
     }
 
@@ -98,7 +100,8 @@ async function startSignup(req, res) {
 
     if (!isValidPassword(password)) {
       return res.status(400).json({
-        message: "Password must be at least 8 characters and cannot exceed the maximum supported length.",
+        message:
+          "Password must be at least 8 characters and cannot exceed the maximum supported length.",
       });
     }
 
@@ -133,9 +136,7 @@ async function startSignup(req, res) {
 
     const verificationCode = generateSixDigitCode();
 
-    const verificationCodeExpiresAt = new Date(
-      Date.now() + 10 * 60 * 1000
-    );
+    const verificationCodeExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
     const existingPendingUser = await PendingUser.findOne({
       email: normalizedEmail,
@@ -185,7 +186,7 @@ async function startSignup(req, res) {
         <p>If you did not create a Serv account, you can ignore this email.</p>
 
         <p>Thank you,<br>Serv Team</p>
-      `
+      `,
     );
 
     if (info.accepted && info.accepted.length > 0) {
@@ -206,24 +207,42 @@ async function startSignup(req, res) {
   }
 }
 
-
-
 // ======================================================
 // VERIFY SIGNUP EMAIL
 // ======================================================
 
 async function verifySignupEmail(req, res) {
   try {
+    if(!isValidBody(req.body)){
+      return res.status(400).json({
+        message: "Invalid request body.",
+      });
+    }
+
     const { email, role, verificationCode } = req.body;
 
-    if (!["customer", "provider"].includes(role)) {
+    if (!isValidRole(role)) {
       return res.status(400).json({
         message: "Invalid account type.",
       });
     }
 
+    if (!isValidEmail(email)) {
+      return res.status(400).json({
+        message: "Invalid email address.",
+      });
+    }
+
+    if (!isValidVerificationCode(verificationCode)) {
+      return res.status(400).json({
+        message: "Invalid verification code format.",
+      });
+    }
+
+    const normalizedEmail = normalizeEmail(email);
+
     const pendingUser = await PendingUser.findOne({
-      email,
+      email: normalizedEmail,
       role,
     });
 

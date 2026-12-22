@@ -31,6 +31,10 @@ function isValidRole(role) {
   return role === "customer" || role === "provider";
 }
 
+function isValidVerificationCode(code) {
+  return typeof code === "string" && /^\d{6}$/.test(code);
+}
+
 // Normalize email before database queries
 function normalizeEmail(email) {
   return email.trim().toLowerCase();
@@ -44,4 +48,5 @@ module.exports = {
   isValidLoginPassword,
   isValidRole,
   normalizeEmail,
+  isValidVerificationCode,
 };
