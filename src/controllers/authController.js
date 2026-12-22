@@ -8,6 +8,16 @@ const User = require("../models/User");
 const PendingUser = require("../models/PendingUser");
 const sendEmail = require("../utils/sendEmail");
 
+const {
+  isValidBody,
+  isValidName,
+  isValidEmail,
+  isValidPassword,
+  isValidLoginPassword,
+  isValidRole,
+  normalizeEmail,
+} = require("../utils/validators");
+
 const CURRENT_TERMS_VERSION = "1.0";
 const RESET_CODE_TTL_MS = 10 * 60 * 1000;
 const RESET_TOKEN_TTL_MS = 10 * 60 * 1000;
@@ -63,9 +73,10 @@ async function issuePasswordResetCode(user) {
 
 // Start signup and send verification code
 
+
 async function startSignup(req, res) {
   try {
-    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
       });
@@ -73,23 +84,21 @@ async function startSignup(req, res) {
 
     const { firstName, lastName, email, password, role, agreeToTerms } = req.body;
 
-    if (typeof firstName !== "string" || !firstName.trim() || firstName.trim().length > 50 || typeof lastName !== "string" || !lastName.trim() || lastName.trim().length > 50) {
+    if (!isValidName(firstName) || !isValidName(lastName)) {
       return res.status(400).json({
         message: "Valid first and last names are required (max 50 characters each).",
       });
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-
-    if (typeof email !== "string" || !emailRegex.test(email.trim()) || email.trim().length > 254) {
+    if (!isValidEmail(email)) {
       return res.status(400).json({
         message: "Invalid email address.",
       });
     }
 
-    if (typeof password !== "string" || password.length < 8 || Buffer.byteLength(password, "utf8") > 72) {
+    if (!isValidPassword(password)) {
       return res.status(400).json({
-        message: "Password must be at least 8 characters and no more than 72 UTF-8 bytes.",
+        message: "Password must be at least 8 characters and cannot exceed the maximum supported length.",
       });
     }
 
@@ -99,13 +108,13 @@ async function startSignup(req, res) {
       });
     }
 
-    if (!["customer", "provider"].includes(role)) {
+    if (!isValidRole(role)) {
       return res.status(400).json({
         message: "Invalid account type.",
       });
     }
 
-    const normalizedEmail = email.trim().toLowerCase();
+    const normalizedEmail = normalizeEmail(email);
     const normalizedFirstName = firstName.trim();
     const normalizedLastName = lastName.trim();
 
@@ -196,6 +205,7 @@ async function startSignup(req, res) {
     });
   }
 }
+
 
 
 // ======================================================
