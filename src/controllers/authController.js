@@ -322,16 +322,30 @@ async function verifySignupEmail(req, res) {
 
 async function resendSignupVerificationCode(req, res) {
   try {
+    if(!isValidBody(req.body)){
+      return res.status(400).json({
+        message: "Invalid request body.",
+      });
+    }
+    
     const { email, role } = req.body;
 
-    if (!["customer", "provider"].includes(role)) {
+    if (!isValidRole(role)) {
       return res.status(400).json({
         message: "Invalid account type.",
       });
     }
+    
+    if(!isValidEmail(email)){
+      return res.status(400).json({
+        message: "Invalid email address"
+      });
+    }
+
+    const normalizedEmail = normalizeEmail(email);
 
     const pendingUser = await PendingUser.findOne({
-      email,
+      email: normalizedEmail,
       role,
     });
 
@@ -352,7 +366,7 @@ async function resendSignupVerificationCode(req, res) {
     await pendingUser.save();
 
     const info = await sendEmail(
-      email,
+      normalizedEmail,
       "Your New Serv Verification Code",
       `Your new Serv verification code is ${verificationCode}. This code will expire in 10 minutes.`,
       `
