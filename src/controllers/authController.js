@@ -1,4 +1,3 @@
-
 require("dotenv").config();
 
 const bcrypt = require("bcrypt");
@@ -36,10 +35,7 @@ function hashResetCode(userId, code) {
 
 // Hash a random reset token
 function hashResetToken(token) {
-  return crypto
-    .createHash("sha256")
-    .update(token)
-    .digest("hex");
+  return crypto.createHash("sha256").update(token).digest("hex");
 }
 
 // Issue a new password reset code
@@ -48,9 +44,7 @@ async function issuePasswordResetCode(user) {
 
   user.passwordResetCodeHash = hashResetCode(user._id, code);
 
-  user.passwordResetExpiresAt = new Date(
-    Date.now() + RESET_CODE_TTL_MS
-  );
+  user.passwordResetExpiresAt = new Date(Date.now() + RESET_CODE_TTL_MS);
 
   user.passwordResetAttempts = 0;
 
@@ -68,9 +62,36 @@ async function issuePasswordResetCode(user) {
 // ======================================================
 
 // Start signup and send verification code
+
 async function startSignup(req, res) {
   try {
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return res.status(400).json({
+        message: "Invalid request body.",
+      });
+    }
+
     const { firstName, lastName, email, password, role, agreeToTerms } = req.body;
+
+    if (typeof firstName !== "string" || !firstName.trim() || firstName.trim().length > 50 || typeof lastName !== "string" || !lastName.trim() || lastName.trim().length > 50) {
+      return res.status(400).json({
+        message: "Valid first and last names are required (max 50 characters each).",
+      });
+    }
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+    if (typeof email !== "string" || !emailRegex.test(email.trim()) || email.trim().length > 254) {
+      return res.status(400).json({
+        message: "Invalid email address.",
+      });
+    }
+
+    if (typeof password !== "string" || password.length < 8 || Buffer.byteLength(password, "utf8") > 72) {
+      return res.status(400).json({
+        message: "Password must be at least 8 characters and no more than 72 UTF-8 bytes.",
+      });
+    }
 
     if (agreeToTerms !== true) {
       return res.status(400).json({
@@ -84,8 +105,12 @@ async function startSignup(req, res) {
       });
     }
 
+    const normalizedEmail = email.trim().toLowerCase();
+    const normalizedFirstName = firstName.trim();
+    const normalizedLastName = lastName.trim();
+
     const existingUser = await User.findOne({
-      email,
+      email: normalizedEmail,
       role,
     });
 
@@ -104,39 +129,37 @@ async function startSignup(req, res) {
     );
 
     const existingPendingUser = await PendingUser.findOne({
-      email,
+      email: normalizedEmail,
       role,
     });
 
     if (existingPendingUser) {
-      existingPendingUser.firstName = firstName;
-      existingPendingUser.lastName = lastName;
+      existingPendingUser.firstName = normalizedFirstName;
+      existingPendingUser.lastName = normalizedLastName;
       existingPendingUser.password = hashPassword;
       existingPendingUser.role = role;
       existingPendingUser.verificationCode = verificationCode;
-      existingPendingUser.verificationCodeExpiresAt =
-        verificationCodeExpiresAt;
-      existingPendingUser.termsVersion= CURRENT_TERMS_VERSION;
-      existingPendingUser.termsAcceptedAt= new Date();
+      existingPendingUser.verificationCodeExpiresAt = verificationCodeExpiresAt;
+      existingPendingUser.termsVersion = CURRENT_TERMS_VERSION;
+      existingPendingUser.termsAcceptedAt = new Date();
 
       await existingPendingUser.save();
     } else {
       await PendingUser.create({
-        firstName,
-        lastName,
-        email,
+        firstName: normalizedFirstName,
+        lastName: normalizedLastName,
+        email: normalizedEmail,
         password: hashPassword,
         role,
         termsVersion: CURRENT_TERMS_VERSION,
         termsAcceptedAt: new Date(),
         verificationCode,
         verificationCodeExpiresAt,
-
       });
     }
 
     const info = await sendEmail(
-      email,
+      normalizedEmail,
       "Verify Your Serv Email",
       `Your Serv verification code is ${verificationCode}. This code will expire in 10 minutes.`,
       `
@@ -174,6 +197,7 @@ async function startSignup(req, res) {
   }
 }
 
+
 // ======================================================
 // VERIFY SIGNUP EMAIL
 // ======================================================
@@ -207,8 +231,7 @@ async function verifySignupEmail(req, res) {
 
     if (pendingUser.verificationCodeExpiresAt < new Date()) {
       return res.status(400).json({
-        message:
-          "Verification code has expired. Please request a new code.",
+        message: "Verification code has expired. Please request a new code.",
       });
     }
 
@@ -220,7 +243,7 @@ async function verifySignupEmail(req, res) {
       role: pendingUser.role,
       isVerified: true,
       termsVersion: pendingUser.termsVersion,
-      termsAcceptedAt: pendingUser.termsAcceptedAt
+      termsAcceptedAt: pendingUser.termsAcceptedAt,
     });
 
     await PendingUser.deleteOne({
@@ -232,13 +255,9 @@ async function verifySignupEmail(req, res) {
       role: newUser.role,
     };
 
-    const token = jwt.sign(
-      payload,
-      process.env.JWT_SECRET,
-      {
-        expiresIn: "1d",
-      }
-    );
+    const token = jwt.sign(payload, process.env.JWT_SECRET, {
+      expiresIn: "1d",
+    });
 
     res.cookie("sessionToken", token, {
       httpOnly: true,
@@ -296,13 +315,10 @@ async function resendSignupVerificationCode(req, res) {
 
     const verificationCode = generateSixDigitCode();
 
-    const verificationCodeExpiresAt = new Date(
-      Date.now() + 10 * 60 * 1000
-    );
+    const verificationCodeExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
     pendingUser.verificationCode = verificationCode;
-    pendingUser.verificationCodeExpiresAt =
-      verificationCodeExpiresAt;
+    pendingUser.verificationCodeExpiresAt = verificationCodeExpiresAt;
 
     await pendingUser.save();
 
@@ -324,7 +340,7 @@ async function resendSignupVerificationCode(req, res) {
         <p>If you did not request a new verification code, you can ignore this email.</p>
 
         <p>Thank you,<br>Serv Team</p>
-      `
+      `,
     );
 
     if (info.accepted && info.accepted.length > 0) {
@@ -371,10 +387,7 @@ async function login(req, res) {
       });
     }
 
-    const isMatch = await bcrypt.compare(
-      password,
-      currentUser.password
-    );
+    const isMatch = await bcrypt.compare(password, currentUser.password);
 
     if (!isMatch) {
       return res.status(401).json({
@@ -387,13 +400,9 @@ async function login(req, res) {
       role: currentUser.role,
     };
 
-    const token = jwt.sign(
-      payload,
-      process.env.JWT_SECRET,
-      {
-        expiresIn: "1d",
-      }
-    );
+    const token = jwt.sign(payload, process.env.JWT_SECRET, {
+      expiresIn: "1d",
+    });
 
     res.cookie("sessionToken", token, {
       httpOnly: true,
@@ -455,9 +464,7 @@ async function forgotPassword(req, res) {
       });
     }
 
-    const passwordResetCode = await issuePasswordResetCode(
-      existingUser
-    );
+    const passwordResetCode = await issuePasswordResetCode(existingUser);
 
     const info = await sendEmail(
       email,
@@ -475,7 +482,7 @@ async function forgotPassword(req, res) {
         <p>If you did not request a password reset, you can ignore this email.</p>
 
         <p>Thank you,<br>Serv Team</p>
-      `
+      `,
     );
 
     if (info.accepted && info.accepted.length > 0) {
@@ -528,18 +535,13 @@ async function verifyPasswordResetCode(req, res) {
     }
 
     // Generate temporary reset authorization
-    const resetToken = crypto
-      .randomBytes(32)
-      .toString("hex");
+    const resetToken = crypto.randomBytes(32).toString("hex");
 
     // Verify and consume the code atomically
     const verifiedUser = await User.findOneAndUpdate(
       {
         _id: user._id,
-        passwordResetCodeHash: hashResetCode(
-          user._id,
-          code
-        ),
+        passwordResetCodeHash: hashResetCode(user._id, code),
         passwordResetExpiresAt: {
           $gt: new Date(),
         },
@@ -549,18 +551,17 @@ async function verifyPasswordResetCode(req, res) {
       },
       {
         $set: {
-          passwordResetTokenHash:
-            hashResetToken(resetToken),
+          passwordResetTokenHash: hashResetToken(resetToken),
 
           passwordResetTokenExpiresAt: new Date(
-            Date.now() + RESET_TOKEN_TTL_MS
+            Date.now() + RESET_TOKEN_TTL_MS,
           ),
         },
         $unset: {
           passwordResetCodeHash: "",
           passwordResetExpiresAt: "",
         },
-      }
+      },
     );
 
     if (!verifiedUser) {
@@ -583,7 +584,7 @@ async function verifyPasswordResetCode(req, res) {
           $inc: {
             passwordResetAttempts: 1,
           },
-        }
+        },
       );
 
       return res.status(400).json({
@@ -641,9 +642,7 @@ async function resendPasswordResetCode(req, res) {
       });
     }
 
-    const passwordResetCode = await issuePasswordResetCode(
-      user
-    );
+    const passwordResetCode = await issuePasswordResetCode(user);
 
     const info = await sendEmail(
       email,
@@ -663,7 +662,7 @@ async function resendPasswordResetCode(req, res) {
         <p>If you did not request this, you can ignore this email.</p>
 
         <p>Thank you,<br>Serv Team</p>
-      `
+      `,
     );
 
     if (info.accepted && info.accepted.length > 0) {
@@ -694,19 +693,13 @@ async function resetPassword(req, res) {
 
     const resetToken = req.cookies?.resetToken;
 
-    if (
-      typeof resetToken !== "string" ||
-      !/^[a-f0-9]{64}$/.test(resetToken)
-    ) {
+    if (typeof resetToken !== "string" || !/^[a-f0-9]{64}$/.test(resetToken)) {
       return res.status(401).json({
         message: "Password reset authorization required.",
       });
     }
 
-    if (
-      typeof newPassword !== "string" ||
-      newPassword.length < 8
-    ) {
+    if (typeof newPassword !== "string" || newPassword.length < 8) {
       return res.status(400).json({
         message: "Password must contain at least 8 characters.",
       });
@@ -727,10 +720,7 @@ async function resetPassword(req, res) {
       });
     }
 
-    const hashedPassword = await bcrypt.hash(
-      newPassword,
-      12
-    );
+    const hashedPassword = await bcrypt.hash(newPassword, 12);
 
     // Atomically change password and consume reset token
     const updatedUser = await User.findOneAndUpdate(
@@ -751,7 +741,7 @@ async function resetPassword(req, res) {
           passwordResetCodeHash: "",
           passwordResetExpiresAt: "",
         },
-      }
+      },
     );
 
     if (!updatedUser) {
@@ -781,17 +771,15 @@ async function resetPassword(req, res) {
 
 async function getCurrentUser(req, res) {
   try {
-    const user = await User.findById(
-      req.user.id
-    ).select(
+    const user = await User.findById(req.user.id).select(
       "-password " +
-      "-passwordResetCode " +
-      "-passwordResetVerified " +
-      "-passwordResetCodeHash " +
-      "-passwordResetExpiresAt " +
-      "-passwordResetAttempts " +
-      "-passwordResetTokenHash " +
-      "-passwordResetTokenExpiresAt"
+        "-passwordResetCode " +
+        "-passwordResetVerified " +
+        "-passwordResetCodeHash " +
+        "-passwordResetExpiresAt " +
+        "-passwordResetAttempts " +
+        "-passwordResetTokenHash " +
+        "-passwordResetTokenExpiresAt",
     );
 
     if (!user) {
@@ -816,20 +804,18 @@ async function getCurrentUser(req, res) {
 // LOG OUT
 // ======================================================
 
-async function logout(req,res){
-   res.clearCookie("sessionToken", {
+async function logout(req, res) {
+  res.clearCookie("sessionToken", {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
     path: "/",
   });
 
-   return res.status(200).json({
+  return res.status(200).json({
     message: "Logged out successfully.",
   });
-
 }
-
 
 // ======================================================
 // EXPORTS
