@@ -366,10 +366,11 @@ async function resendSignupVerificationCode(req, res) {
 
     const verificationCode = generateSixDigitCode();
 
+    const hashedVerificationCode = hashVerificationCode(pendingUser._id, verificationCode);
     const verificationCodeExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-    pendingUser.verificationCode = verificationCode;
+    pendingUser.verificationCodeHash = hashedVerificationCode;
     pendingUser.verificationCodeExpiresAt = verificationCodeExpiresAt;
+    pendingUser.verificationAttempts = 0;
 
     await pendingUser.save();
 
@@ -393,6 +394,8 @@ async function resendSignupVerificationCode(req, res) {
         <p>Thank you,<br>Serv Team</p>
       `,
     );
+
+   
 
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
