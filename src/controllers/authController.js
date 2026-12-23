@@ -541,7 +541,7 @@ async function forgotPassword(req, res) {
     const passwordResetCode = await issuePasswordResetCode(existingUser);
 
     const info = await sendEmail(
-      email,
+      normalizedEmail,
       "Reset Your Serv Password",
       `Your Serv password reset code is ${passwordResetCode}. This code will expire in 10 minutes.`,
       `
