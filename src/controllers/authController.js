@@ -501,23 +501,34 @@ async function login(req, res) {
 
 async function forgotPassword(req, res) {
   try {
-    const { email, role } = req.body;
-
-    if (
-      typeof email !== "string" ||
-      !email.trim() ||
-      !["customer", "provider"].includes(role)
-    ) {
+     if(!isValidBody(req.body)){
       return res.status(400).json({
-        message: "Invalid reset request.",
+        message: "Invalid request body.",
       });
     }
+   
+    const { email, role } = req.body;
+
+    if (!isValidRole(role)) {
+      return res.status(400).json({
+        message: "Invalid account type.",
+      });
+    }
+
+    if(!isValidEmail(email)){
+      return res.status(400).json({
+        message: "Invalid email address.",
+      });
+    }
+
+    const normalizedEmail = normalizeEmail(email)
+
 
     const successMessage =
       "If an account exists with that email, a password reset code has been sent.";
 
     const existingUser = await User.findOne({
-      email,
+      email: normalizedEmail,
       role,
     });
 
@@ -572,22 +583,38 @@ async function forgotPassword(req, res) {
 
 async function verifyPasswordResetCode(req, res) {
   try {
-    const { email, role, code } = req.body;
-
-    if (
-      typeof email !== "string" ||
-      !email.trim() ||
-      !["customer", "provider"].includes(role) ||
-      typeof code !== "string" ||
-      !/^\d{6}$/.test(code)
-    ) {
+    if(!isValidBody(req.body)){
       return res.status(400).json({
-        message: "Invalid verification request.",
+        message: "Invalid request body.",
       });
     }
 
+    const { email, role, code } = req.body;
+
+    if (!isValidRole(role)) {
+      return res.status(400).json({
+        message: "Invalid account type.",
+      });
+    }
+
+    if(!isValidEmail(email)){
+      return res.status(400).json({
+        message: "Invalid email address.",
+      });
+    }
+
+    if (!isValidVerificationCode(code)) {
+      return res.status(400).json({
+        message: "Invalid verification code format.",
+      });
+    }
+
+    const normalizedEmail = normalizeEmail(email);
+
+
+
     const user = await User.findOne({
-      email,
+      email: normalizedEmail,
       role,
     });
 
@@ -679,23 +706,32 @@ async function verifyPasswordResetCode(req, res) {
 
 async function resendPasswordResetCode(req, res) {
   try {
-    const { email, role } = req.body;
-
-    if (
-      typeof email !== "string" ||
-      !email.trim() ||
-      !["customer", "provider"].includes(role)
-    ) {
+     if(!isValidBody(req.body)){
       return res.status(400).json({
-        message: "Invalid reset request.",
+        message: "Invalid request body.",
       });
     }
+
+    const { email, role } = req.body;
+
+   if (!isValidRole(role)) {
+      return res.status(400).json({
+        message: "Invalid account type.",
+      });
+    }
+
+    if(!isValidEmail(email)){
+      return res.status(400).json({
+        message: "Invalid email address.",
+      });
+    }
+    const normalizedEmail = normalizeEmail(email);
 
     const successMessage =
       "If an account exists with that email, a new password reset code has been sent.";
 
     const user = await User.findOne({
-      email,
+      email: normalizedEmail,
       role,
     });
 
@@ -708,7 +744,7 @@ async function resendPasswordResetCode(req, res) {
     const passwordResetCode = await issuePasswordResetCode(user);
 
     const info = await sendEmail(
-      email,
+      normalizedEmail,
       "Your New Serv Password Reset Code",
       `Your new Serv password reset code is ${passwordResetCode}. This code will expire in 10 minutes.`,
       `
