@@ -30,9 +30,14 @@ const pendingUserSchema = new mongoose.Schema(
       enum: ["customer", "provider"],
       required: true,
     },
-    verificationCode: {
+    verificationCodeHash: {
       type: String,
       required: true,
+    },
+    verificationAttempts: {
+      type: Number,
+       default: 0,
+       min: 0,
     },
 
     verificationCodeExpiresAt: {

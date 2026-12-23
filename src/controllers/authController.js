@@ -37,7 +37,7 @@ function generateSixDigitCode() {
 }
 
 // Hash a password reset code using a secret key
-function hashResetCode(userId, code) {
+function hashVerificationCode(userId, code) {
   return crypto
     .createHmac("sha256", process.env.RESET_CODE_SECRET)
     .update(`${userId}:${code}`)
@@ -53,7 +53,7 @@ function hashResetToken(token) {
 async function issuePasswordResetCode(user) {
   const code = generateSixDigitCode();
 
-  user.passwordResetCodeHash = hashResetCode(user._id, code);
+  user.passwordResetCodeHash = hashVerificationCode(user._id, code);
 
   user.passwordResetExpiresAt = new Date(Date.now() + RESET_CODE_TTL_MS);
 
@@ -144,18 +144,21 @@ async function startSignup(req, res) {
     });
 
     if (existingPendingUser) {
+      const hashedVerificationCode = hashVerificationCode(existingPendingUser._id, verificationCode);
       existingPendingUser.firstName = normalizedFirstName;
       existingPendingUser.lastName = normalizedLastName;
       existingPendingUser.password = hashPassword;
       existingPendingUser.role = role;
-      existingPendingUser.verificationCode = verificationCode;
+      existingPendingUser.verificationCodeHash = hashedVerificationCode;
       existingPendingUser.verificationCodeExpiresAt = verificationCodeExpiresAt;
+      existingPendingUser.verificationAttempts = 0;
       existingPendingUser.termsVersion = CURRENT_TERMS_VERSION;
       existingPendingUser.termsAcceptedAt = new Date();
 
       await existingPendingUser.save();
     } else {
-      await PendingUser.create({
+    
+      const pendingUser = new PendingUser({
         firstName: normalizedFirstName,
         lastName: normalizedLastName,
         email: normalizedEmail,
@@ -163,9 +166,12 @@ async function startSignup(req, res) {
         role,
         termsVersion: CURRENT_TERMS_VERSION,
         termsAcceptedAt: new Date(),
-        verificationCode,
         verificationCodeExpiresAt,
       });
+
+        const hashedVerificationCode = hashVerificationCode(pendingUser._id, verificationCode);
+        pendingUser.verificationCodeHash = hashedVerificationCode;
+        await pendingUser.save();
     }
 
     const info = await sendEmail(
@@ -188,6 +194,8 @@ async function startSignup(req, res) {
         <p>Thank you,<br>Serv Team</p>
       `,
     );
+
+
 
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
@@ -631,7 +639,7 @@ async function verifyPasswordResetCode(req, res) {
     const verifiedUser = await User.findOneAndUpdate(
       {
         _id: user._id,
-        passwordResetCodeHash: hashResetCode(user._id, code),
+        passwordResetCodeHash: hashVerificationCode(user._id, code),
         passwordResetExpiresAt: {
           $gt: new Date(),
         },
