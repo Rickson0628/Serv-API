@@ -541,7 +541,7 @@ async function forgotPassword(req, res) {
     const passwordResetCode = await issuePasswordResetCode(existingUser);
 
     const info = await sendEmail(
-      email,
+      normalizedEmail,
       "Reset Your Serv Password",
       `Your Serv password reset code is ${passwordResetCode}. This code will expire in 10 minutes.`,
       `
@@ -788,8 +788,13 @@ async function resendPasswordResetCode(req, res) {
 
 async function resetPassword(req, res) {
   try {
-    const { newPassword } = req.body;
+    if (!isValidBody(req.body)) {
+      return res.status(400).json({
+        message: "Invalid request body.",
+      });
+    }
 
+    const { newPassword } = req.body;
     const resetToken = req.cookies?.resetToken;
 
     if (typeof resetToken !== "string" || !/^[a-f0-9]{64}$/.test(resetToken)) {
@@ -798,14 +803,14 @@ async function resetPassword(req, res) {
       });
     }
 
-    if (typeof newPassword !== "string" || newPassword.length < 8) {
+    if (!isValidPassword(newPassword)) {
       return res.status(400).json({
-        message: "Password must contain at least 8 characters.",
+        message: "Password must be at least 8 characters and cannot exceed the maximum supported length.",
       });
     }
 
     const tokenHash = hashResetToken(resetToken);
-
+    
     const resetUser = await User.findOne({
       passwordResetTokenHash: tokenHash,
       passwordResetTokenExpiresAt: {
