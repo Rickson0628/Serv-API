@@ -122,6 +122,7 @@ async function startSignup(req, res) {
     const normalizedFirstName = firstName.trim();
     const normalizedLastName = lastName.trim();
 
+    // Check whether a registered account already exists
     const existingUser = await User.findOne({
       email: normalizedEmail,
       role,
@@ -133,34 +134,86 @@ async function startSignup(req, res) {
       });
     }
 
-    const hashPassword = await bcrypt.hash(password, 12);
-
-    const verificationCode = generateSixDigitCode();
-
-    const verificationCodeExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
+    // Check whether a pending signup exists
     const existingPendingUser = await PendingUser.findOne({
       email: normalizedEmail,
       role,
     });
 
+    const cooldownMs = 60 * 1000;
+
+    // Initial cooldown check for user feedback
+    if (existingPendingUser?.verificationCodeIssuedAt) {
+      const cooldownEndsAt =
+        existingPendingUser.verificationCodeIssuedAt.getTime() +
+        cooldownMs;
+
+      const remainingMs = cooldownEndsAt - Date.now();
+
+      if (remainingMs > 0) {
+        const secondsLeft = Math.ceil(remainingMs / 1000);
+
+        return res.status(429).json({
+          message: `A verification code has already been sent. Please wait ${secondsLeft} seconds before requesting a new one.`,
+        });
+      }
+    }
+
+    // Generate password hash and verification code
+    const hashPassword = await bcrypt.hash(password, 12);
+    const verificationCode = generateSixDigitCode();
+
+    const verificationCodeIssuedAt = new Date();
+
+    const verificationCodeExpiresAt = new Date(
+      verificationCodeIssuedAt.getTime() + 10 * 60 * 1000,
+    );
+
+    const cooldownThreshold = new Date(
+      verificationCodeIssuedAt.getTime() - cooldownMs,
+    );
+
     if (existingPendingUser) {
+      // Update an existing pending signup
       const hashedVerificationCode = hashVerificationCode(
         existingPendingUser._id,
         verificationCode,
       );
-      existingPendingUser.firstName = normalizedFirstName;
-      existingPendingUser.lastName = normalizedLastName;
-      existingPendingUser.password = hashPassword;
-      existingPendingUser.role = role;
-      existingPendingUser.verificationCodeHash = hashedVerificationCode;
-      existingPendingUser.verificationCodeExpiresAt = verificationCodeExpiresAt;
-      existingPendingUser.verificationAttempts = 0;
-      existingPendingUser.termsVersion = CURRENT_TERMS_VERSION;
-      existingPendingUser.termsAcceptedAt = new Date();
 
-      await existingPendingUser.save();
+      const updatedPendingUser = await PendingUser.findOneAndUpdate(
+        {
+          _id: existingPendingUser._id,
+          verificationCodeIssuedAt: {
+            $lte: cooldownThreshold,
+          },
+        },
+        {
+          $set: {
+            firstName: normalizedFirstName,
+            lastName: normalizedLastName,
+            password: hashPassword,
+            verificationCodeHash: hashedVerificationCode,
+            verificationCodeExpiresAt,
+            verificationCodeIssuedAt,
+            verificationAttempts: 0,
+            termsVersion: CURRENT_TERMS_VERSION,
+            termsAcceptedAt: new Date(),
+          },
+        },
+        {
+          new: true,
+          runValidators: true,
+        },
+      );
+
+      if (!updatedPendingUser) {
+        return res.status(409).json({
+          message:
+            "The signup request has changed or another code was recently requested. Please try again shortly.",
+        });
+      }
     } else {
+      // Create a new pending signup
       const pendingUser = new PendingUser({
         firstName: normalizedFirstName,
         lastName: normalizedLastName,
@@ -170,16 +223,21 @@ async function startSignup(req, res) {
         termsVersion: CURRENT_TERMS_VERSION,
         termsAcceptedAt: new Date(),
         verificationCodeExpiresAt,
+        verificationCodeIssuedAt,
+        verificationAttempts: 0,
       });
 
       const hashedVerificationCode = hashVerificationCode(
         pendingUser._id,
         verificationCode,
       );
+
       pendingUser.verificationCodeHash = hashedVerificationCode;
+
       await pendingUser.save();
     }
 
+    // Send email only after a successful database write
     const info = await sendEmail(
       normalizedEmail,
       "Verify Your Serv Email",
@@ -211,7 +269,18 @@ async function startSignup(req, res) {
       message: "Unable to send verification email.",
     });
   } catch (err) {
-    console.error(err);
+    // Handle simultaneous first-time signup requests
+    if (
+      err.code === 11000 &&
+      err.keyPattern?.email &&
+      err.keyPattern?.role
+    ) {
+      return res.status(409).json({
+        message: "A signup is already in progress. Please try again shortly.",
+      });
+    }
+
+    console.error("Signup failed:", err.name, err.code);
 
     return res.status(500).json({
       message: "Internal server error.",
@@ -274,9 +343,7 @@ async function verifySignupEmail(req, res) {
       });
     }
 
-    if (
-      pendingUser.verificationAttempts >= MAX_SIGNUP_CODE_ATTEMPTS
-    ) {
+    if (pendingUser.verificationAttempts >= MAX_SIGNUP_CODE_ATTEMPTS) {
       return res.status(429).json({
         message: "Allowable attempts exceeded. Please request a new code.",
       });
@@ -314,18 +381,17 @@ async function verifySignupEmail(req, res) {
 
     try {
       newUser = await session.withTransaction(async () => {
-        const verifiedPendingUser =
-          await PendingUser.findOneAndDelete(
-            {
-              _id: pendingUser._id,
-              verificationCodeHash: hashedVerificationCode,
-              verificationCodeExpiresAt: { $gt: new Date() },
-              verificationAttempts: {
-                $lt: MAX_SIGNUP_CODE_ATTEMPTS,
-              },
+        const verifiedPendingUser = await PendingUser.findOneAndDelete(
+          {
+            _id: pendingUser._id,
+            verificationCodeHash: hashedVerificationCode,
+            verificationCodeExpiresAt: { $gt: new Date() },
+            verificationAttempts: {
+              $lt: MAX_SIGNUP_CODE_ATTEMPTS,
             },
-            { session },
-          );
+          },
+          { session },
+        );
 
         if (!verifiedPendingUser) {
           return null;
@@ -392,11 +458,7 @@ async function verifySignupEmail(req, res) {
       },
     });
   } catch (err) {
-    if (
-      err.code === 11000 &&
-      err.keyPattern?.email &&
-      err.keyPattern?.role
-    ) {
+    if (err.code === 11000 && err.keyPattern?.email && err.keyPattern?.role) {
       return res.status(409).json({
         message: "An account with this email and role already exists.",
       });

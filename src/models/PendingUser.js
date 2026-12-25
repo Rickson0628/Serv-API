@@ -36,15 +36,19 @@ const pendingUserSchema = new mongoose.Schema(
     },
     verificationAttempts: {
       type: Number,
-       default: 0,
-       min: 0,
+      default: 0,
+      min: 0,
+    },
+    verificationCodeIssuedAt: {
+      type: Date,
+      required: true,
     },
 
     verificationCodeExpiresAt: {
       type: Date,
       required: true,
     },
-    
+
     termsVersion: {
       type: String,
       required: true,
