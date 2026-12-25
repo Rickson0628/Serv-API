@@ -3,6 +3,7 @@ require("dotenv").config();
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const crypto = require("node:crypto");
+const mongoose = require("mongoose");
 
 const User = require("../models/User");
 const PendingUser = require("../models/PendingUser");
@@ -19,25 +20,80 @@ const {
   normalizeEmail,
 } = require("../utils/validators");
 
-const CURRENT_TERMS_VERSION = "1.0";
-const RESET_CODE_TTL_MS = 10 * 60 * 1000;
-const RESET_TOKEN_TTL_MS = 10 * 60 * 1000;
-const MAX_RESET_CODE_ATTEMPTS = 5;
-const MAX_SIGNUP_CODE_ATTEMPTS = 5;
+// ======================================================
+// AUTHENTICATION CONFIGURATION
+// ======================================================
 
-const resetCookieOptions = {
+const CURRENT_TERMS_VERSION = "1.0";
+const BCRYPT_SALT_ROUNDS = 12;
+
+const SECOND_MS = 1000;
+const MINUTE_MS = 60 * SECOND_MS;
+
+const CODE_RESEND_COOLDOWN_MS = MINUTE_MS;
+
+const SIGNUP_CODE_TTL_MINUTES = 10;
+const RESET_CODE_TTL_MINUTES = 10;
+
+const SIGNUP_CODE_TTL_MS = SIGNUP_CODE_TTL_MINUTES * MINUTE_MS;
+const RESET_CODE_TTL_MS = RESET_CODE_TTL_MINUTES * MINUTE_MS;
+const RESET_TOKEN_TTL_MS = 10 * MINUTE_MS;
+
+const MAX_SIGNUP_CODE_ATTEMPTS = 5;
+const MAX_RESET_CODE_ATTEMPTS = 5;
+
+// JWT expiry uses seconds; Express cookie maxAge uses milliseconds.
+const SESSION_TTL_MS = 24 * 60 * MINUTE_MS;
+const SESSION_TTL_SECONDS = SESSION_TTL_MS / SECOND_MS;
+
+const AUTH_COOKIE_OPTIONS = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
   sameSite: "lax",
   path: "/",
 };
 
-// Generate a cryptographically secure 6-digit code
+// ======================================================
+// SHARED AUTHENTICATION HELPERS
+// ======================================================
+
+// Generate a JWT and keep its lifetime synchronized with the session cookie.
+function setSessionCookie(res, user) {
+  const token = jwt.sign(
+    {
+      id: user._id,
+      role: user.role,
+    },
+    process.env.JWT_SECRET,
+    {
+      expiresIn: SESSION_TTL_SECONDS,
+    },
+  );
+
+  res.cookie("sessionToken", token, {
+    ...AUTH_COOKIE_OPTIONS,
+    maxAge: SESSION_TTL_MS,
+  });
+}
+
+// Return only the account fields intended for signup and login responses.
+function toPublicUser(user) {
+  return {
+    id: user._id,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    email: user.email,
+    role: user.role,
+    isVerified: user.isVerified,
+  };
+}
+
+// Generate a cryptographically secure 6-digit code.
 function generateSixDigitCode() {
   return crypto.randomInt(100000, 1000000).toString();
 }
 
-// Hash a password reset code using a secret key
+// Hash signup and reset codes using a secret key and the user ID.
 function hashVerificationCode(userId, code) {
   return crypto
     .createHmac("sha256", process.env.RESET_CODE_SECRET)
@@ -45,13 +101,13 @@ function hashVerificationCode(userId, code) {
     .digest("hex");
 }
 
-// Hash a random reset token
+// Hash the reset token before storing it in the database.
 function hashResetToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-// Issue a new password reset code
 async function issuePasswordResetCode(user) {
+  // Prepare a fresh reset code, expiry and attempt counter.
   const code = generateSixDigitCode();
 
   user.passwordResetCodeHash = hashVerificationCode(user._id, code);
@@ -60,7 +116,7 @@ async function issuePasswordResetCode(user) {
 
   user.passwordResetAttempts = 0;
 
-  // Invalidate previous reset authorization
+  // Invalidate previous reset authorization.
   user.passwordResetTokenHash = null;
   user.passwordResetTokenExpiresAt = null;
 
@@ -73,10 +129,9 @@ async function issuePasswordResetCode(user) {
 // SIGNUP
 // ======================================================
 
-// Start signup and send verification code
-
 async function startSignup(req, res) {
   try {
+    // Validate all signup details before database writes or password hashing.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -118,11 +173,12 @@ async function startSignup(req, res) {
       });
     }
 
+    // Normalize account details consistently before lookup and storage.
     const normalizedEmail = normalizeEmail(email);
     const normalizedFirstName = firstName.trim();
     const normalizedLastName = lastName.trim();
 
-    // Check whether a registered account already exists
+    // Reject an already-registered email and role before changing a pending signup.
     const existingUser = await User.findOne({
       email: normalizedEmail,
       role,
@@ -134,23 +190,21 @@ async function startSignup(req, res) {
       });
     }
 
-    // Check whether a pending signup exists
     const existingPendingUser = await PendingUser.findOne({
       email: normalizedEmail,
       role,
     });
 
-    const cooldownMs = 60 * 1000;
-
-    // Initial cooldown check for user feedback
+    // Perform an early cooldown check to avoid unnecessary password hashing.
     if (existingPendingUser?.verificationCodeIssuedAt) {
       const cooldownEndsAt =
-        existingPendingUser.verificationCodeIssuedAt.getTime() + cooldownMs;
+        existingPendingUser.verificationCodeIssuedAt.getTime() +
+        CODE_RESEND_COOLDOWN_MS;
 
       const remainingMs = cooldownEndsAt - Date.now();
 
       if (remainingMs > 0) {
-        const secondsLeft = Math.ceil(remainingMs / 1000);
+        const secondsLeft = Math.ceil(remainingMs / SECOND_MS);
 
         return res.status(429).json({
           message: `A verification code has already been sent. Please wait ${secondsLeft} seconds before requesting a new one.`,
@@ -158,27 +212,27 @@ async function startSignup(req, res) {
       }
     }
 
-    // Generate password hash and verification code
-    const hashPassword = await bcrypt.hash(password, 12);
+    // Prepare the hashed password, verification code and timestamps for either signup path.
+    const hashPassword = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
     const verificationCode = generateSixDigitCode();
 
     const verificationCodeIssuedAt = new Date();
 
     const verificationCodeExpiresAt = new Date(
-      verificationCodeIssuedAt.getTime() + 10 * 60 * 1000,
+      verificationCodeIssuedAt.getTime() + SIGNUP_CODE_TTL_MS,
     );
 
     const cooldownThreshold = new Date(
-      verificationCodeIssuedAt.getTime() - cooldownMs,
+      verificationCodeIssuedAt.getTime() - CODE_RESEND_COOLDOWN_MS,
     );
 
     if (existingPendingUser) {
-      // Update an existing pending signup
       const hashedVerificationCode = hashVerificationCode(
         existingPendingUser._id,
         verificationCode,
       );
 
+      // Recheck the cooldown atomically to prevent concurrent code issuance.
       const updatedPendingUser = await PendingUser.findOneAndUpdate(
         {
           _id: existingPendingUser._id,
@@ -212,7 +266,7 @@ async function startSignup(req, res) {
         });
       }
     } else {
-      // Create a new pending signup
+      // Create a pending record when there is no existing signup.
       const pendingUser = new PendingUser({
         firstName: normalizedFirstName,
         lastName: normalizedLastName,
@@ -236,11 +290,11 @@ async function startSignup(req, res) {
       await pendingUser.save();
     }
 
-    // Send email only after a successful database write
+    // Send the verification email only after a successful database write.
     const info = await sendEmail(
       normalizedEmail,
       "Verify Your Serv Email",
-      `Your Serv verification code is ${verificationCode}. This code will expire in 10 minutes.`,
+      `Your Serv verification code is ${verificationCode}. This code will expire in ${SIGNUP_CODE_TTL_MINUTES} minutes.`,
       `
         <h2>Verify Your Email</h2>
 
@@ -250,7 +304,7 @@ async function startSignup(req, res) {
 
         <h1>${verificationCode}</h1>
 
-        <p>This code will expire in 10 minutes.</p>
+        <p>This code will expire in ${SIGNUP_CODE_TTL_MINUTES} minutes.</p>
 
         <p>If you did not create a Serv account, you can ignore this email.</p>
 
@@ -268,7 +322,7 @@ async function startSignup(req, res) {
       message: "Unable to send verification email.",
     });
   } catch (err) {
-    // Handle simultaneous first-time signup requests
+    // Handle duplicate-key errors caused by simultaneous first-time signup requests.
     if (err.code === 11000 && err.keyPattern?.email && err.keyPattern?.role) {
       return res.status(409).json({
         message: "A signup is already in progress. Please try again shortly.",
@@ -286,9 +340,10 @@ async function startSignup(req, res) {
 // ======================================================
 // VERIFY SIGNUP EMAIL
 // ======================================================
+
 async function verifySignupEmail(req, res) {
   try {
-    // 1. Validate request
+    // Validate the email, account role and verification code format.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -315,9 +370,9 @@ async function verifySignupEmail(req, res) {
       });
     }
 
+    // Retrieve the pending signup and reject missing, expired or exhausted codes.
     const normalizedEmail = normalizeEmail(email);
 
-    // 2. Retrieve and validate pending user
     const pendingUser = await PendingUser.findOne({
       email: normalizedEmail,
       role,
@@ -349,7 +404,7 @@ async function verifySignupEmail(req, res) {
       verificationCode,
     );
 
-    // 3. Handle incorrect verification code
+    // Increment failed attempts only if the same verification code is still active.
     if (pendingUser.verificationCodeHash !== hashedVerificationCode) {
       await PendingUser.updateOne(
         {
@@ -370,12 +425,13 @@ async function verifySignupEmail(req, res) {
       });
     }
 
-    // 4. Start transaction
+    // Consume the pending signup and create the account in a single transaction.
     const session = await mongoose.startSession();
     let newUser;
 
     try {
       newUser = await session.withTransaction(async () => {
+        // Recheck the hash, expiry and attempts before consuming the pending record.
         const verifiedPendingUser = await PendingUser.findOneAndDelete(
           {
             _id: pendingUser._id,
@@ -392,6 +448,7 @@ async function verifySignupEmail(req, res) {
           return null;
         }
 
+        // Create the registered account using the consumed pending user's information.
         const [createdUser] = await User.create(
           [
             {
@@ -414,7 +471,6 @@ async function verifySignupEmail(req, res) {
       await session.endSession();
     }
 
-    // 5. Handle invalidated verification request
     if (!newUser) {
       return res.status(400).json({
         message:
@@ -422,35 +478,12 @@ async function verifySignupEmail(req, res) {
       });
     }
 
-    // 6. Generate JWT after successful commit
-    const payload = {
-      id: newUser._id,
-      role: newUser.role,
-    };
+    // Establish the authenticated session only after the transaction commits.
+    setSessionCookie(res, newUser);
 
-    const token = jwt.sign(payload, process.env.JWT_SECRET, {
-      expiresIn: "1d",
-    });
-
-    res.cookie("sessionToken", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      maxAge: 1000 * 60 * 60 * 24,
-      path: "/",
-    });
-
-    // 7. Return response
     return res.status(201).json({
       message: "Account created successfully.",
-      user: {
-        id: newUser._id,
-        firstName: newUser.firstName,
-        lastName: newUser.lastName,
-        email: newUser.email,
-        role: newUser.role,
-        isVerified: newUser.isVerified,
-      },
+      user: toPublicUser(newUser),
     });
   } catch (err) {
     if (err.code === 11000 && err.keyPattern?.email && err.keyPattern?.role) {
@@ -473,6 +506,7 @@ async function verifySignupEmail(req, res) {
 
 async function resendSignupVerificationCode(req, res) {
   try {
+    // Validate the requested account identity before attempting a resend.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -500,6 +534,7 @@ async function resendSignupVerificationCode(req, res) {
       role,
     });
 
+    // Use a consistent response for missing, ineligible and successfully updated signups.
     const genericMessage =
       "If a pending signup exists and is eligible for a new verification code, an email will be sent.";
 
@@ -509,26 +544,31 @@ async function resendSignupVerificationCode(req, res) {
       });
     }
 
+    // Prepare a replacement code, cooldown threshold and expiry before updating the database.
     const verificationCode = generateSixDigitCode();
 
     const hashedVerificationCode = hashVerificationCode(
       pendingUser._id,
       verificationCode,
     );
+
     const verificationCodeIssuedAt = new Date();
-    const cooldownMs = 60 * 1000;
 
     const cooldownThreshold = new Date(
-      verificationCodeIssuedAt.getTime() - cooldownMs,
-    );
-    const verificationCodeExpiresAt = new Date(
-      verificationCodeIssuedAt.getTime() + 10 * 60 * 1000,
+      verificationCodeIssuedAt.getTime() - CODE_RESEND_COOLDOWN_MS,
     );
 
+    const verificationCodeExpiresAt = new Date(
+      verificationCodeIssuedAt.getTime() + SIGNUP_CODE_TTL_MS,
+    );
+
+    // Replace the verification code only if the previous issue time satisfies the cooldown.
     const updatedPendingUser = await PendingUser.findOneAndUpdate(
       {
         _id: pendingUser._id,
-        verificationCodeIssuedAt: { $lte: remainingThreshold },
+        verificationCodeIssuedAt: {
+          $lte: cooldownThreshold,
+        },
       },
       {
         $set: {
@@ -538,16 +578,23 @@ async function resendSignupVerificationCode(req, res) {
           verificationAttempts: 0,
         },
       },
-      { new: true, runValidators: true },
+      {
+        new: true,
+        runValidators: true,
+      },
     );
 
     if (!updatedPendingUser) {
-      return res.status(200).json({ message: genericMessage });
+      return res.status(200).json({
+        message: genericMessage,
+      });
     }
+
+    // Send the replacement code only after the atomic cooldown check succeeds.
     const info = await sendEmail(
       normalizedEmail,
       "Your New Serv Verification Code",
-      `Your new Serv verification code is ${verificationCode}. This code will expire in 10 minutes.`,
+      `Your new Serv verification code is ${verificationCode}. This code will expire in ${SIGNUP_CODE_TTL_MINUTES} minutes.`,
       `
         <h2>Verify Your Email</h2>
 
@@ -557,7 +604,7 @@ async function resendSignupVerificationCode(req, res) {
 
         <h1>${verificationCode}</h1>
 
-        <p>This code will expire in 10 minutes.</p>
+        <p>This code will expire in ${SIGNUP_CODE_TTL_MINUTES} minutes.</p>
 
         <p>If you did not request a new verification code, you can ignore this email.</p>
 
@@ -589,6 +636,7 @@ async function resendSignupVerificationCode(req, res) {
 
 async function login(req, res) {
   try {
+    // Validate the login credentials before querying the account.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -614,6 +662,8 @@ async function login(req, res) {
         message: "Invalid email address.",
       });
     }
+
+    // Retrieve the account and verify the submitted password.
     const normalizedEmail = normalizeEmail(email);
 
     const currentUser = await User.findOne({
@@ -635,33 +685,12 @@ async function login(req, res) {
       });
     }
 
-    const payload = {
-      id: currentUser._id,
-      role: currentUser.role,
-    };
-
-    const token = jwt.sign(payload, process.env.JWT_SECRET, {
-      expiresIn: "1d",
-    });
-
-    res.cookie("sessionToken", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      maxAge: 1000 * 60 * 60 * 24,
-      path: "/",
-    });
+    // Establish an authenticated session only after validating the credentials.
+    setSessionCookie(res, currentUser);
 
     return res.status(200).json({
       message: "User successfully logged in.",
-      user: {
-        id: currentUser._id,
-        firstName: currentUser.firstName,
-        lastName: currentUser.lastName,
-        email: currentUser.email,
-        role: currentUser.role,
-        isVerified: currentUser.isVerified,
-      },
+      user: toPublicUser(currentUser),
     });
   } catch (err) {
     console.error(err);
@@ -678,6 +707,7 @@ async function login(req, res) {
 
 async function forgotPassword(req, res) {
   try {
+    // Validate the account identity before requesting a password reset.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -700,6 +730,7 @@ async function forgotPassword(req, res) {
 
     const normalizedEmail = normalizeEmail(email);
 
+    // Keep the success response consistent whether or not an account exists.
     const successMessage =
       "If an account exists with that email, a password reset code has been sent.";
 
@@ -714,12 +745,13 @@ async function forgotPassword(req, res) {
       });
     }
 
+    // Persist the new reset code before emailing it to the account.
     const passwordResetCode = await issuePasswordResetCode(existingUser);
 
     const info = await sendEmail(
       normalizedEmail,
       "Reset Your Serv Password",
-      `Your Serv password reset code is ${passwordResetCode}. This code will expire in 10 minutes.`,
+      `Your Serv password reset code is ${passwordResetCode}. This code will expire in ${RESET_CODE_TTL_MINUTES} minutes.`,
       `
         <h2>Reset Your Password</h2>
 
@@ -727,7 +759,7 @@ async function forgotPassword(req, res) {
 
         <h1>${passwordResetCode}</h1>
 
-        <p>This code will expire in 10 minutes.</p>
+        <p>This code will expire in ${RESET_CODE_TTL_MINUTES} minutes.</p>
 
         <p>If you did not request a password reset, you can ignore this email.</p>
 
@@ -759,6 +791,7 @@ async function forgotPassword(req, res) {
 
 async function verifyPasswordResetCode(req, res) {
   try {
+    // Validate the account identity and reset code format.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -785,6 +818,7 @@ async function verifyPasswordResetCode(req, res) {
       });
     }
 
+    // Find the account without revealing its existence in the failure response.
     const normalizedEmail = normalizeEmail(email);
 
     const user = await User.findOne({
@@ -798,10 +832,10 @@ async function verifyPasswordResetCode(req, res) {
       });
     }
 
-    // Generate temporary reset authorization
+    // Generate a temporary token that authorizes the password reset.
     const resetToken = crypto.randomBytes(32).toString("hex");
 
-    // Verify and consume the code atomically
+    // Verify the code, create reset authorization and invalidate the code atomically.
     const verifiedUser = await User.findOneAndUpdate(
       {
         _id: user._id,
@@ -816,7 +850,6 @@ async function verifyPasswordResetCode(req, res) {
       {
         $set: {
           passwordResetTokenHash: hashResetToken(resetToken),
-
           passwordResetTokenExpiresAt: new Date(
             Date.now() + RESET_TOKEN_TTL_MS,
           ),
@@ -829,7 +862,7 @@ async function verifyPasswordResetCode(req, res) {
     );
 
     if (!verifiedUser) {
-      // Count incorrect verification attempts
+      // Increment failed attempts only while a reset code is active and below the attempt limit.
       await User.updateOne(
         {
           _id: user._id,
@@ -856,9 +889,9 @@ async function verifyPasswordResetCode(req, res) {
       });
     }
 
-    // Set separate password-reset cookie
+    // Store temporary reset authorization in a separate HTTP-only cookie.
     res.cookie("resetToken", resetToken, {
-      ...resetCookieOptions,
+      ...AUTH_COOKIE_OPTIONS,
       maxAge: RESET_TOKEN_TTL_MS,
     });
 
@@ -880,6 +913,7 @@ async function verifyPasswordResetCode(req, res) {
 
 async function resendPasswordResetCode(req, res) {
   try {
+    // Validate the account identity before requesting a replacement reset code.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -899,8 +933,10 @@ async function resendPasswordResetCode(req, res) {
         message: "Invalid email address.",
       });
     }
+
     const normalizedEmail = normalizeEmail(email);
 
+    // Use the same success response for missing accounts and successful resends.
     const successMessage =
       "If an account exists with that email, a new password reset code has been sent.";
 
@@ -915,12 +951,13 @@ async function resendPasswordResetCode(req, res) {
       });
     }
 
+    // Store a replacement reset code and invalidate previous reset authorization.
     const passwordResetCode = await issuePasswordResetCode(user);
 
     const info = await sendEmail(
       normalizedEmail,
       "Your New Serv Password Reset Code",
-      `Your new Serv password reset code is ${passwordResetCode}. This code will expire in 10 minutes.`,
+      `Your new Serv password reset code is ${passwordResetCode}. This code will expire in ${RESET_CODE_TTL_MINUTES} minutes.`,
       `
         <h2>Reset Your Password</h2>
 
@@ -930,7 +967,7 @@ async function resendPasswordResetCode(req, res) {
 
         <h1>${passwordResetCode}</h1>
 
-        <p>This code will expire in 10 minutes.</p>
+        <p>This code will expire in ${RESET_CODE_TTL_MINUTES} minutes.</p>
 
         <p>If you did not request this, you can ignore this email.</p>
 
@@ -962,6 +999,7 @@ async function resendPasswordResetCode(req, res) {
 
 async function resetPassword(req, res) {
   try {
+    // Validate the request body, temporary reset cookie and new password.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -984,6 +1022,7 @@ async function resetPassword(req, res) {
       });
     }
 
+    // Retrieve the account associated with a valid, unexpired reset token.
     const tokenHash = hashResetToken(resetToken);
 
     const resetUser = await User.findOne({
@@ -999,9 +1038,10 @@ async function resetPassword(req, res) {
       });
     }
 
-    const hashedPassword = await bcrypt.hash(newPassword, 12);
+    // Hash the new password before the atomic update rechecks authorization.
+    const hashedPassword = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
 
-    // Atomically change password and consume reset token
+    // Recheck the reset token, update the password and consume authorization atomically.
     const updatedUser = await User.findOneAndUpdate(
       {
         _id: resetUser._id,
@@ -1029,8 +1069,8 @@ async function resetPassword(req, res) {
       });
     }
 
-    // Remove temporary reset cookie
-    res.clearCookie("resetToken", resetCookieOptions);
+    // Remove the temporary reset cookie after the password is successfully changed.
+    res.clearCookie("resetToken", AUTH_COOKIE_OPTIONS);
 
     return res.status(200).json({
       message: "Password changed successfully.",
@@ -1050,6 +1090,7 @@ async function resetPassword(req, res) {
 
 async function getCurrentUser(req, res) {
   try {
+    // Retrieve the authenticated user while excluding credential and reset fields.
     const user = await User.findById(req.user.id).select(
       "-password " +
         "-passwordResetCode " +
@@ -1080,25 +1121,17 @@ async function getCurrentUser(req, res) {
 }
 
 // ======================================================
-// LOG OUT
+// LOGOUT
 // ======================================================
 
 async function logout(req, res) {
-  res.clearCookie("sessionToken", {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    path: "/",
-  });
+  // Clear the session cookie using the same options used when issuing it.
+  res.clearCookie("sessionToken", AUTH_COOKIE_OPTIONS);
 
   return res.status(200).json({
     message: "Logged out successfully.",
   });
 }
-
-// ======================================================
-// EXPORTS
-// ======================================================
 
 module.exports = {
   startSignup,
