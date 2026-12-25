@@ -145,8 +145,7 @@ async function startSignup(req, res) {
     // Initial cooldown check for user feedback
     if (existingPendingUser?.verificationCodeIssuedAt) {
       const cooldownEndsAt =
-        existingPendingUser.verificationCodeIssuedAt.getTime() +
-        cooldownMs;
+        existingPendingUser.verificationCodeIssuedAt.getTime() + cooldownMs;
 
       const remainingMs = cooldownEndsAt - Date.now();
 
@@ -270,11 +269,7 @@ async function startSignup(req, res) {
     });
   } catch (err) {
     // Handle simultaneous first-time signup requests
-    if (
-      err.code === 11000 &&
-      err.keyPattern?.email &&
-      err.keyPattern?.role
-    ) {
+    if (err.code === 11000 && err.keyPattern?.email && err.keyPattern?.role) {
       return res.status(409).json({
         message: "A signup is already in progress. Please try again shortly.",
       });
@@ -505,10 +500,12 @@ async function resendSignupVerificationCode(req, res) {
       role,
     });
 
+    const genericMessage =
+      "If a pending signup exists and is eligible for a new verification code, an email will be sent.";
+
     if (!pendingUser) {
       return res.status(200).json({
-        message:
-          "If a pending signup exists for that email, a new verification code has been sent.",
+        message: genericMessage,
       });
     }
 
@@ -518,13 +515,35 @@ async function resendSignupVerificationCode(req, res) {
       pendingUser._id,
       verificationCode,
     );
-    const verificationCodeExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
-    pendingUser.verificationCodeHash = hashedVerificationCode;
-    pendingUser.verificationCodeExpiresAt = verificationCodeExpiresAt;
-    pendingUser.verificationAttempts = 0;
+    const verificationCodeIssuedAt = new Date();
+    const cooldownMs = 60 * 1000;
 
-    await pendingUser.save();
+    const cooldownThreshold = new Date(
+      verificationCodeIssuedAt.getTime() - cooldownMs,
+    );
+    const verificationCodeExpiresAt = new Date(
+      verificationCodeIssuedAt.getTime() + 10 * 60 * 1000,
+    );
 
+    const updatedPendingUser = await PendingUser.findOneAndUpdate(
+      {
+        _id: pendingUser._id,
+        verificationCodeIssuedAt: { $lte: remainingThreshold },
+      },
+      {
+        $set: {
+          verificationCodeIssuedAt,
+          verificationCodeHash: hashedVerificationCode,
+          verificationCodeExpiresAt,
+          verificationAttempts: 0,
+        },
+      },
+      { new: true, runValidators: true },
+    );
+
+    if (!updatedPendingUser) {
+      return res.status(200).json({ message: genericMessage });
+    }
     const info = await sendEmail(
       normalizedEmail,
       "Your New Serv Verification Code",
@@ -548,8 +567,7 @@ async function resendSignupVerificationCode(req, res) {
 
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
-        message:
-          "If a pending signup exists for that email, a new verification code has been sent.",
+        message: genericMessage,
       });
     }
 
