@@ -23,6 +23,7 @@ const CURRENT_TERMS_VERSION = "1.0";
 const RESET_CODE_TTL_MS = 10 * 60 * 1000;
 const RESET_TOKEN_TTL_MS = 10 * 60 * 1000;
 const MAX_RESET_CODE_ATTEMPTS = 5;
+const MAX_SIGNUP_CODE_ATTEMPTS = 5;
 
 const resetCookieOptions = {
   httpOnly: true,
@@ -144,7 +145,10 @@ async function startSignup(req, res) {
     });
 
     if (existingPendingUser) {
-      const hashedVerificationCode = hashVerificationCode(existingPendingUser._id, verificationCode);
+      const hashedVerificationCode = hashVerificationCode(
+        existingPendingUser._id,
+        verificationCode,
+      );
       existingPendingUser.firstName = normalizedFirstName;
       existingPendingUser.lastName = normalizedLastName;
       existingPendingUser.password = hashPassword;
@@ -157,7 +161,6 @@ async function startSignup(req, res) {
 
       await existingPendingUser.save();
     } else {
-    
       const pendingUser = new PendingUser({
         firstName: normalizedFirstName,
         lastName: normalizedLastName,
@@ -169,9 +172,12 @@ async function startSignup(req, res) {
         verificationCodeExpiresAt,
       });
 
-        const hashedVerificationCode = hashVerificationCode(pendingUser._id, verificationCode);
-        pendingUser.verificationCodeHash = hashedVerificationCode;
-        await pendingUser.save();
+      const hashedVerificationCode = hashVerificationCode(
+        pendingUser._id,
+        verificationCode,
+      );
+      pendingUser.verificationCodeHash = hashedVerificationCode;
+      await pendingUser.save();
     }
 
     const info = await sendEmail(
@@ -195,8 +201,6 @@ async function startSignup(req, res) {
       `,
     );
 
-
-
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
         message: "Verification code sent successfully.",
@@ -218,10 +222,10 @@ async function startSignup(req, res) {
 // ======================================================
 // VERIFY SIGNUP EMAIL
 // ======================================================
-
 async function verifySignupEmail(req, res) {
   try {
-    if(!isValidBody(req.body)){
+    // 1. Validate request
+    if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
       });
@@ -249,6 +253,7 @@ async function verifySignupEmail(req, res) {
 
     const normalizedEmail = normalizeEmail(email);
 
+    // 2. Retrieve and validate pending user
     const pendingUser = await PendingUser.findOne({
       email: normalizedEmail,
       role,
@@ -260,33 +265,103 @@ async function verifySignupEmail(req, res) {
       });
     }
 
-    if (pendingUser.verificationCode !== verificationCode) {
-      return res.status(401).json({
-        message: "Invalid verification code.",
-      });
-    }
-
-    if (pendingUser.verificationCodeExpiresAt < new Date()) {
+    if (
+      !pendingUser.verificationCodeExpiresAt ||
+      pendingUser.verificationCodeExpiresAt <= new Date()
+    ) {
       return res.status(400).json({
         message: "Verification code has expired. Please request a new code.",
       });
     }
 
-    const newUser = await User.create({
-      firstName: pendingUser.firstName,
-      lastName: pendingUser.lastName,
-      email: pendingUser.email,
-      password: pendingUser.password,
-      role: pendingUser.role,
-      isVerified: true,
-      termsVersion: pendingUser.termsVersion,
-      termsAcceptedAt: pendingUser.termsAcceptedAt,
-    });
+    if (
+      pendingUser.verificationAttempts >= MAX_SIGNUP_CODE_ATTEMPTS
+    ) {
+      return res.status(429).json({
+        message: "Allowable attempts exceeded. Please request a new code.",
+      });
+    }
 
-    await PendingUser.deleteOne({
-      _id: pendingUser._id,
-    });
+    const hashedVerificationCode = hashVerificationCode(
+      pendingUser._id,
+      verificationCode,
+    );
 
+    // 3. Handle incorrect verification code
+    if (pendingUser.verificationCodeHash !== hashedVerificationCode) {
+      await PendingUser.updateOne(
+        {
+          _id: pendingUser._id,
+          verificationCodeHash: pendingUser.verificationCodeHash,
+          verificationCodeExpiresAt: { $gt: new Date() },
+          verificationAttempts: {
+            $lt: MAX_SIGNUP_CODE_ATTEMPTS,
+          },
+        },
+        {
+          $inc: { verificationAttempts: 1 },
+        },
+      );
+
+      return res.status(400).json({
+        message: "Invalid verification code.",
+      });
+    }
+
+    // 4. Start transaction
+    const session = await mongoose.startSession();
+    let newUser;
+
+    try {
+      newUser = await session.withTransaction(async () => {
+        const verifiedPendingUser =
+          await PendingUser.findOneAndDelete(
+            {
+              _id: pendingUser._id,
+              verificationCodeHash: hashedVerificationCode,
+              verificationCodeExpiresAt: { $gt: new Date() },
+              verificationAttempts: {
+                $lt: MAX_SIGNUP_CODE_ATTEMPTS,
+              },
+            },
+            { session },
+          );
+
+        if (!verifiedPendingUser) {
+          return null;
+        }
+
+        const [createdUser] = await User.create(
+          [
+            {
+              firstName: verifiedPendingUser.firstName,
+              lastName: verifiedPendingUser.lastName,
+              email: verifiedPendingUser.email,
+              password: verifiedPendingUser.password,
+              role: verifiedPendingUser.role,
+              isVerified: true,
+              termsVersion: verifiedPendingUser.termsVersion,
+              termsAcceptedAt: verifiedPendingUser.termsAcceptedAt,
+            },
+          ],
+          { session },
+        );
+
+        return createdUser;
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    // 5. Handle invalidated verification request
+    if (!newUser) {
+      return res.status(400).json({
+        message:
+          "Verification request is no longer valid. Please request a new code.",
+      });
+    }
+
+    // 6. Generate JWT after successful commit
     const payload = {
       id: newUser._id,
       role: newUser.role,
@@ -304,6 +379,7 @@ async function verifySignupEmail(req, res) {
       path: "/",
     });
 
+    // 7. Return response
     return res.status(201).json({
       message: "Account created successfully.",
       user: {
@@ -316,7 +392,17 @@ async function verifySignupEmail(req, res) {
       },
     });
   } catch (err) {
-    console.error(err);
+    if (
+      err.code === 11000 &&
+      err.keyPattern?.email &&
+      err.keyPattern?.role
+    ) {
+      return res.status(409).json({
+        message: "An account with this email and role already exists.",
+      });
+    }
+
+    console.error("Signup verification failed:", err.name, err.code);
 
     return res.status(500).json({
       message: "Internal server error.",
@@ -330,12 +416,12 @@ async function verifySignupEmail(req, res) {
 
 async function resendSignupVerificationCode(req, res) {
   try {
-    if(!isValidBody(req.body)){
+    if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
       });
     }
-    
+
     const { email, role } = req.body;
 
     if (!isValidRole(role)) {
@@ -343,10 +429,10 @@ async function resendSignupVerificationCode(req, res) {
         message: "Invalid account type.",
       });
     }
-    
-    if(!isValidEmail(email)){
+
+    if (!isValidEmail(email)) {
       return res.status(400).json({
-        message: "Invalid email address"
+        message: "Invalid email address",
       });
     }
 
@@ -366,7 +452,10 @@ async function resendSignupVerificationCode(req, res) {
 
     const verificationCode = generateSixDigitCode();
 
-    const hashedVerificationCode = hashVerificationCode(pendingUser._id, verificationCode);
+    const hashedVerificationCode = hashVerificationCode(
+      pendingUser._id,
+      verificationCode,
+    );
     const verificationCodeExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
     pendingUser.verificationCodeHash = hashedVerificationCode;
     pendingUser.verificationCodeExpiresAt = verificationCodeExpiresAt;
@@ -395,8 +484,6 @@ async function resendSignupVerificationCode(req, res) {
       `,
     );
 
-   
-
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
         message:
@@ -422,12 +509,12 @@ async function resendSignupVerificationCode(req, res) {
 
 async function login(req, res) {
   try {
-     if(!isValidBody(req.body)){
+    if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
       });
     }
-   
+
     const { email, password, role } = req.body;
 
     if (!isValidRole(role)) {
@@ -436,19 +523,18 @@ async function login(req, res) {
       });
     }
 
-    if(!isValidLoginPassword(password)){
+    if (!isValidLoginPassword(password)) {
       return res.status(400).json({
         message: "Invalid password.",
       });
     }
 
-    if(!isValidEmail(email)){
+    if (!isValidEmail(email)) {
       return res.status(400).json({
         message: "Invalid email address.",
       });
     }
-    const normalizedEmail = normalizeEmail(email)
-
+    const normalizedEmail = normalizeEmail(email);
 
     const currentUser = await User.findOne({
       email: normalizedEmail,
@@ -512,12 +598,12 @@ async function login(req, res) {
 
 async function forgotPassword(req, res) {
   try {
-     if(!isValidBody(req.body)){
+    if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
       });
     }
-   
+
     const { email, role } = req.body;
 
     if (!isValidRole(role)) {
@@ -526,14 +612,13 @@ async function forgotPassword(req, res) {
       });
     }
 
-    if(!isValidEmail(email)){
+    if (!isValidEmail(email)) {
       return res.status(400).json({
         message: "Invalid email address.",
       });
     }
 
-    const normalizedEmail = normalizeEmail(email)
-
+    const normalizedEmail = normalizeEmail(email);
 
     const successMessage =
       "If an account exists with that email, a password reset code has been sent.";
@@ -594,7 +679,7 @@ async function forgotPassword(req, res) {
 
 async function verifyPasswordResetCode(req, res) {
   try {
-    if(!isValidBody(req.body)){
+    if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
       });
@@ -608,7 +693,7 @@ async function verifyPasswordResetCode(req, res) {
       });
     }
 
-    if(!isValidEmail(email)){
+    if (!isValidEmail(email)) {
       return res.status(400).json({
         message: "Invalid email address.",
       });
@@ -621,8 +706,6 @@ async function verifyPasswordResetCode(req, res) {
     }
 
     const normalizedEmail = normalizeEmail(email);
-
-
 
     const user = await User.findOne({
       email: normalizedEmail,
@@ -717,7 +800,7 @@ async function verifyPasswordResetCode(req, res) {
 
 async function resendPasswordResetCode(req, res) {
   try {
-     if(!isValidBody(req.body)){
+    if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
       });
@@ -725,13 +808,13 @@ async function resendPasswordResetCode(req, res) {
 
     const { email, role } = req.body;
 
-   if (!isValidRole(role)) {
+    if (!isValidRole(role)) {
       return res.status(400).json({
         message: "Invalid account type.",
       });
     }
 
-    if(!isValidEmail(email)){
+    if (!isValidEmail(email)) {
       return res.status(400).json({
         message: "Invalid email address.",
       });
@@ -816,12 +899,13 @@ async function resetPassword(req, res) {
 
     if (!isValidPassword(newPassword)) {
       return res.status(400).json({
-        message: "Password must be at least 8 characters and cannot exceed the maximum supported length.",
+        message:
+          "Password must be at least 8 characters and cannot exceed the maximum supported length.",
       });
     }
 
     const tokenHash = hashResetToken(resetToken);
-    
+
     const resetUser = await User.findOne({
       passwordResetTokenHash: tokenHash,
       passwordResetTokenExpiresAt: {
