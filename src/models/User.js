@@ -48,16 +48,15 @@ const userSchema = new mongoose.Schema(
       required: true,
     },
 
-    passwordResetCode: {
-      type: String,
-      default: "",
-    },
-
     passwordResetCodeHash: {
       type: String,
       default: null,
     },
     passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    passwordResetCodeIssuedAt: {
       type: Date,
       default: null,
     },

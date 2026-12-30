@@ -99,21 +99,53 @@ function hashResetToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+function getCodeTimestamps() {
+  const issuedAt = new Date();
+
+  return {
+    issuedAt,
+    expiresAt: new Date(issuedAt.getTime() + CODE_TTL_MS),
+    cooldownThreshold: new Date(issuedAt.getTime() - CODE_RESEND_COOLDOWN_MS),
+  };
+}
+
 async function issuePasswordResetCode(user) {
   // Prepare a fresh reset code, expiry and attempt counter.
   const code = generateSixDigitCode();
+  const { issuedAt, expiresAt, cooldownThreshold } = getCodeTimestamps();
 
-  user.passwordResetCodeHash = hashVerificationCode(user._id, code);
+  const passwordResetCodeHash = hashVerificationCode(user._id, code);
 
-  user.passwordResetExpiresAt = new Date(Date.now() + CODE_TTL_MS);
-
-  user.passwordResetAttempts = 0;
+  const passwordResetAttempts = 0;
 
   // Invalidate previous reset authorization.
-  user.passwordResetTokenHash = null;
-  user.passwordResetTokenExpiresAt = null;
+  const passwordResetTokenHash = null;
+  const passwordResetTokenExpiresAt = null;
 
-  await user.save();
+  const currentUser = await User.findOneAndUpdate(
+    {
+      _id: user._id,
+      $or: [
+        { passwordResetCodeIssuedAt: null },
+        { passwordResetCodeIssuedAt: { $lte: cooldownThreshold } },
+      ],
+    },
+    {
+      passwordResetCodeHash,
+      passwordResetExpiresAt: expiresAt,
+      passwordResetCodeIssuedAt: issuedAt,
+      passwordResetAttempts,
+      passwordResetTokenHash,
+      passwordResetTokenExpiresAt,
+    },
+    {
+      runValidators: true,
+    },
+  );
+
+  if (!currentUser) {
+    return null;
+  }
 
   return code;
 }
@@ -724,8 +756,8 @@ async function forgotPassword(req, res) {
     const normalizedEmail = normalizeEmail(email);
 
     // Keep the success response consistent whether or not an account exists.
-    const successMessage =
-      "If an account exists with that email, a password reset code has been sent.";
+    const genericMessage =
+      "If an account exists and is eligible for a new password reset code, an email will be sent.";
 
     const existingUser = await User.findOne({
       email: normalizedEmail,
@@ -734,12 +766,19 @@ async function forgotPassword(req, res) {
 
     if (!existingUser) {
       return res.status(200).json({
-        message: successMessage,
+        message: genericMessage,
       });
     }
 
     // Persist the new reset code before emailing it to the account.
     const passwordResetCode = await issuePasswordResetCode(existingUser);
+
+    // Skip email delivery if the atomic cooldown check prevents code issuance.
+    if (!passwordResetCode) {
+      return res.status(200).json({
+        message: genericMessage,
+      });
+    }
 
     const info = await sendEmail(
       normalizedEmail,
@@ -762,7 +801,7 @@ async function forgotPassword(req, res) {
 
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
-        message: successMessage,
+        message: genericMessage,
       });
     }
 
