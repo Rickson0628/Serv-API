@@ -27,24 +27,17 @@ const {
 const CURRENT_TERMS_VERSION = "1.0";
 const BCRYPT_SALT_ROUNDS = 12;
 
-const SECOND_MS = 1000;
-const MINUTE_MS = 60 * SECOND_MS;
+const MINUTE_MS = 60 * 1000;
 
+// Verification code settings
 const CODE_RESEND_COOLDOWN_MS = MINUTE_MS;
+const CODE_TTL_MINUTES = 10;
+const CODE_TTL_MS = CODE_TTL_MINUTES * MINUTE_MS;
+const MAX_CODE_ATTEMPTS = 5;
 
-const SIGNUP_CODE_TTL_MINUTES = 10;
-const RESET_CODE_TTL_MINUTES = 10;
-
-const SIGNUP_CODE_TTL_MS = SIGNUP_CODE_TTL_MINUTES * MINUTE_MS;
-const RESET_CODE_TTL_MS = RESET_CODE_TTL_MINUTES * MINUTE_MS;
+// Reset authorization and session lifetimes
 const RESET_TOKEN_TTL_MS = 10 * MINUTE_MS;
-
-const MAX_SIGNUP_CODE_ATTEMPTS = 5;
-const MAX_RESET_CODE_ATTEMPTS = 5;
-
-// JWT expiry uses seconds; Express cookie maxAge uses milliseconds.
 const SESSION_TTL_MS = 24 * 60 * MINUTE_MS;
-const SESSION_TTL_SECONDS = SESSION_TTL_MS / SECOND_MS;
 
 const AUTH_COOKIE_OPTIONS = {
   httpOnly: true,
@@ -66,7 +59,7 @@ function setSessionCookie(res, user) {
     },
     process.env.JWT_SECRET,
     {
-      expiresIn: SESSION_TTL_SECONDS,
+      expiresIn: SESSION_TTL_MS / 1000,
     },
   );
 
@@ -112,7 +105,7 @@ async function issuePasswordResetCode(user) {
 
   user.passwordResetCodeHash = hashVerificationCode(user._id, code);
 
-  user.passwordResetExpiresAt = new Date(Date.now() + RESET_CODE_TTL_MS);
+  user.passwordResetExpiresAt = new Date(Date.now() + CODE_TTL_MS);
 
   user.passwordResetAttempts = 0;
 
@@ -204,7 +197,7 @@ async function startSignup(req, res) {
       const remainingMs = cooldownEndsAt - Date.now();
 
       if (remainingMs > 0) {
-        const secondsLeft = Math.ceil(remainingMs / SECOND_MS);
+        const secondsLeft = Math.ceil(remainingMs / 1000);
 
         return res.status(429).json({
           message: `A verification code has already been sent. Please wait ${secondsLeft} seconds before requesting a new one.`,
@@ -219,7 +212,7 @@ async function startSignup(req, res) {
     const verificationCodeIssuedAt = new Date();
 
     const verificationCodeExpiresAt = new Date(
-      verificationCodeIssuedAt.getTime() + SIGNUP_CODE_TTL_MS,
+      verificationCodeIssuedAt.getTime() + CODE_TTL_MS,
     );
 
     const cooldownThreshold = new Date(
@@ -294,7 +287,7 @@ async function startSignup(req, res) {
     const info = await sendEmail(
       normalizedEmail,
       "Verify Your Serv Email",
-      `Your Serv verification code is ${verificationCode}. This code will expire in ${SIGNUP_CODE_TTL_MINUTES} minutes.`,
+      `Your Serv verification code is ${verificationCode}. This code will expire in ${CODE_TTL_MINUTES} minutes.`,
       `
         <h2>Verify Your Email</h2>
 
@@ -304,7 +297,7 @@ async function startSignup(req, res) {
 
         <h1>${verificationCode}</h1>
 
-        <p>This code will expire in ${SIGNUP_CODE_TTL_MINUTES} minutes.</p>
+        <p>This code will expire in ${CODE_TTL_MINUTES} minutes.</p>
 
         <p>If you did not create a Serv account, you can ignore this email.</p>
 
@@ -393,7 +386,7 @@ async function verifySignupEmail(req, res) {
       });
     }
 
-    if (pendingUser.verificationAttempts >= MAX_SIGNUP_CODE_ATTEMPTS) {
+    if (pendingUser.verificationAttempts >= MAX_CODE_ATTEMPTS) {
       return res.status(429).json({
         message: "Allowable attempts exceeded. Please request a new code.",
       });
@@ -412,7 +405,7 @@ async function verifySignupEmail(req, res) {
           verificationCodeHash: pendingUser.verificationCodeHash,
           verificationCodeExpiresAt: { $gt: new Date() },
           verificationAttempts: {
-            $lt: MAX_SIGNUP_CODE_ATTEMPTS,
+            $lt: MAX_CODE_ATTEMPTS,
           },
         },
         {
@@ -438,7 +431,7 @@ async function verifySignupEmail(req, res) {
             verificationCodeHash: hashedVerificationCode,
             verificationCodeExpiresAt: { $gt: new Date() },
             verificationAttempts: {
-              $lt: MAX_SIGNUP_CODE_ATTEMPTS,
+              $lt: MAX_CODE_ATTEMPTS,
             },
           },
           { session },
@@ -559,7 +552,7 @@ async function resendSignupVerificationCode(req, res) {
     );
 
     const verificationCodeExpiresAt = new Date(
-      verificationCodeIssuedAt.getTime() + SIGNUP_CODE_TTL_MS,
+      verificationCodeIssuedAt.getTime() + CODE_TTL_MS,
     );
 
     // Replace the verification code only if the previous issue time satisfies the cooldown.
@@ -594,7 +587,7 @@ async function resendSignupVerificationCode(req, res) {
     const info = await sendEmail(
       normalizedEmail,
       "Your New Serv Verification Code",
-      `Your new Serv verification code is ${verificationCode}. This code will expire in ${SIGNUP_CODE_TTL_MINUTES} minutes.`,
+      `Your new Serv verification code is ${verificationCode}. This code will expire in ${CODE_TTL_MINUTES} minutes.`,
       `
         <h2>Verify Your Email</h2>
 
@@ -604,7 +597,7 @@ async function resendSignupVerificationCode(req, res) {
 
         <h1>${verificationCode}</h1>
 
-        <p>This code will expire in ${SIGNUP_CODE_TTL_MINUTES} minutes.</p>
+        <p>This code will expire in ${CODE_TTL_MINUTES} minutes.</p>
 
         <p>If you did not request a new verification code, you can ignore this email.</p>
 
@@ -707,7 +700,7 @@ async function login(req, res) {
 
 async function forgotPassword(req, res) {
   try {
-    // Validate the account identity before requesting a password reset.
+    // Validate the account identity before requesting a reset.
     if (!isValidBody(req.body)) {
       return res.status(400).json({
         message: "Invalid request body.",
@@ -751,7 +744,7 @@ async function forgotPassword(req, res) {
     const info = await sendEmail(
       normalizedEmail,
       "Reset Your Serv Password",
-      `Your Serv password reset code is ${passwordResetCode}. This code will expire in ${RESET_CODE_TTL_MINUTES} minutes.`,
+      `Your Serv password reset code is ${passwordResetCode}. This code will expire in ${CODE_TTL_MINUTES} minutes.`,
       `
         <h2>Reset Your Password</h2>
 
@@ -759,7 +752,7 @@ async function forgotPassword(req, res) {
 
         <h1>${passwordResetCode}</h1>
 
-        <p>This code will expire in ${RESET_CODE_TTL_MINUTES} minutes.</p>
+        <p>This code will expire in ${CODE_TTL_MINUTES} minutes.</p>
 
         <p>If you did not request a password reset, you can ignore this email.</p>
 
@@ -844,7 +837,7 @@ async function verifyPasswordResetCode(req, res) {
           $gt: new Date(),
         },
         passwordResetAttempts: {
-          $lt: MAX_RESET_CODE_ATTEMPTS,
+          $lt: MAX_CODE_ATTEMPTS,
         },
       },
       {
@@ -874,7 +867,7 @@ async function verifyPasswordResetCode(req, res) {
             $gt: new Date(),
           },
           passwordResetAttempts: {
-            $lt: MAX_RESET_CODE_ATTEMPTS,
+            $lt: MAX_CODE_ATTEMPTS,
           },
         },
         {
@@ -957,7 +950,7 @@ async function resendPasswordResetCode(req, res) {
     const info = await sendEmail(
       normalizedEmail,
       "Your New Serv Password Reset Code",
-      `Your new Serv password reset code is ${passwordResetCode}. This code will expire in ${RESET_CODE_TTL_MINUTES} minutes.`,
+      `Your new Serv password reset code is ${passwordResetCode}. This code will expire in ${CODE_TTL_MINUTES} minutes.`,
       `
         <h2>Reset Your Password</h2>
 
@@ -967,7 +960,7 @@ async function resendPasswordResetCode(req, res) {
 
         <h1>${passwordResetCode}</h1>
 
-        <p>This code will expire in ${RESET_CODE_TTL_MINUTES} minutes.</p>
+        <p>This code will expire in ${CODE_TTL_MINUTES} minutes.</p>
 
         <p>If you did not request this, you can ignore this email.</p>
 
@@ -1132,6 +1125,10 @@ async function logout(req, res) {
     message: "Logged out successfully.",
   });
 }
+
+// ======================================================
+// EXPORTS
+// ======================================================
 
 module.exports = {
   startSignup,
