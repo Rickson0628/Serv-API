@@ -39,6 +39,13 @@ const MAX_CODE_ATTEMPTS = 5;
 const RESET_TOKEN_TTL_MS = 10 * MINUTE_MS;
 const SESSION_TTL_MS = 24 * 60 * MINUTE_MS;
 
+// Generic verification responses
+const SIGNUP_GENERIC_MESSAGE =
+  "If a pending signup exists and is eligible for a new verification code, an email will be sent.";
+
+const PASSWORD_RESET_GENERIC_MESSAGE =
+  "If an account exists and is eligible for a new password reset code, an email will be sent.";
+
 const AUTH_COOKIE_OPTIONS = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
@@ -99,22 +106,39 @@ function hashResetToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+// Calculate the issue time, expiry and cooldown threshold from the same timestamp.
 function getCodeTimestamps() {
   const issuedAt = new Date();
 
   return {
     issuedAt,
     expiresAt: new Date(issuedAt.getTime() + CODE_TTL_MS),
-    cooldownThreshold: new Date(issuedAt.getTime() - CODE_RESEND_COOLDOWN_MS),
+    cooldownThreshold: new Date(
+      issuedAt.getTime() - CODE_RESEND_COOLDOWN_MS,
+    ),
+  };
+}
+
+// Prepare a verification code and its associated hash and timestamps.
+function prepareVerificationCode(userId) {
+  const code = generateSixDigitCode();
+
+  return {
+    code,
+    codeHash: hashVerificationCode(userId, code),
+    ...getCodeTimestamps(),
   };
 }
 
 async function issuePasswordResetCode(user) {
   // Prepare a fresh reset code, expiry and attempt counter.
-  const code = generateSixDigitCode();
-  const { issuedAt, expiresAt, cooldownThreshold } = getCodeTimestamps();
-
-  const passwordResetCodeHash = hashVerificationCode(user._id, code);
+  const {
+    code,
+    codeHash: passwordResetCodeHash,
+    issuedAt,
+    expiresAt,
+    cooldownThreshold,
+  } = prepareVerificationCode(user._id);
 
   const passwordResetAttempts = 0;
 
@@ -239,24 +263,20 @@ async function startSignup(req, res) {
 
     // Prepare the hashed password, verification code and timestamps for either signup path.
     const hashPassword = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
-    const verificationCode = generateSixDigitCode();
 
-    const verificationCodeIssuedAt = new Date();
+    // Reserve an ID for a new pending user so its code hash is tied to the correct document.
+    const pendingUserId =
+      existingPendingUser?._id ?? new mongoose.Types.ObjectId();
 
-    const verificationCodeExpiresAt = new Date(
-      verificationCodeIssuedAt.getTime() + CODE_TTL_MS,
-    );
-
-    const cooldownThreshold = new Date(
-      verificationCodeIssuedAt.getTime() - CODE_RESEND_COOLDOWN_MS,
-    );
+    const {
+      code: verificationCode,
+      codeHash: hashedVerificationCode,
+      issuedAt: verificationCodeIssuedAt,
+      expiresAt: verificationCodeExpiresAt,
+      cooldownThreshold,
+    } = prepareVerificationCode(pendingUserId);
 
     if (existingPendingUser) {
-      const hashedVerificationCode = hashVerificationCode(
-        existingPendingUser._id,
-        verificationCode,
-      );
-
       // Recheck the cooldown atomically to prevent concurrent code issuance.
       const updatedPendingUser = await PendingUser.findOneAndUpdate(
         {
@@ -293,6 +313,7 @@ async function startSignup(req, res) {
     } else {
       // Create a pending record when there is no existing signup.
       const pendingUser = new PendingUser({
+        _id: pendingUserId,
         firstName: normalizedFirstName,
         lastName: normalizedLastName,
         email: normalizedEmail,
@@ -300,17 +321,11 @@ async function startSignup(req, res) {
         role,
         termsVersion: CURRENT_TERMS_VERSION,
         termsAcceptedAt: new Date(),
+        verificationCodeHash: hashedVerificationCode,
         verificationCodeExpiresAt,
         verificationCodeIssuedAt,
         verificationAttempts: 0,
       });
-
-      const hashedVerificationCode = hashVerificationCode(
-        pendingUser._id,
-        verificationCode,
-      );
-
-      pendingUser.verificationCodeHash = hashedVerificationCode;
 
       await pendingUser.save();
     }
@@ -560,32 +575,20 @@ async function resendSignupVerificationCode(req, res) {
     });
 
     // Use a consistent response for missing, ineligible and successfully updated signups.
-    const genericMessage =
-      "If a pending signup exists and is eligible for a new verification code, an email will be sent.";
-
     if (!pendingUser) {
       return res.status(200).json({
-        message: genericMessage,
+        message: SIGNUP_GENERIC_MESSAGE,
       });
     }
 
     // Prepare a replacement code, cooldown threshold and expiry before updating the database.
-    const verificationCode = generateSixDigitCode();
-
-    const hashedVerificationCode = hashVerificationCode(
-      pendingUser._id,
-      verificationCode,
-    );
-
-    const verificationCodeIssuedAt = new Date();
-
-    const cooldownThreshold = new Date(
-      verificationCodeIssuedAt.getTime() - CODE_RESEND_COOLDOWN_MS,
-    );
-
-    const verificationCodeExpiresAt = new Date(
-      verificationCodeIssuedAt.getTime() + CODE_TTL_MS,
-    );
+    const {
+      code: verificationCode,
+      codeHash: hashedVerificationCode,
+      issuedAt: verificationCodeIssuedAt,
+      expiresAt: verificationCodeExpiresAt,
+      cooldownThreshold,
+    } = prepareVerificationCode(pendingUser._id);
 
     // Replace the verification code only if the previous issue time satisfies the cooldown.
     const updatedPendingUser = await PendingUser.findOneAndUpdate(
@@ -611,7 +614,7 @@ async function resendSignupVerificationCode(req, res) {
 
     if (!updatedPendingUser) {
       return res.status(200).json({
-        message: genericMessage,
+        message: SIGNUP_GENERIC_MESSAGE,
       });
     }
 
@@ -639,7 +642,7 @@ async function resendSignupVerificationCode(req, res) {
 
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
-        message: genericMessage,
+        message: SIGNUP_GENERIC_MESSAGE,
       });
     }
 
@@ -756,9 +759,6 @@ async function forgotPassword(req, res) {
     const normalizedEmail = normalizeEmail(email);
 
     // Keep the success response consistent whether or not an account exists.
-    const genericMessage =
-      "If an account exists and is eligible for a new password reset code, an email will be sent.";
-
     const existingUser = await User.findOne({
       email: normalizedEmail,
       role,
@@ -766,7 +766,7 @@ async function forgotPassword(req, res) {
 
     if (!existingUser) {
       return res.status(200).json({
-        message: genericMessage,
+        message: PASSWORD_RESET_GENERIC_MESSAGE,
       });
     }
 
@@ -776,7 +776,7 @@ async function forgotPassword(req, res) {
     // Skip email delivery if the atomic cooldown check prevents code issuance.
     if (!passwordResetCode) {
       return res.status(200).json({
-        message: genericMessage,
+        message: PASSWORD_RESET_GENERIC_MESSAGE,
       });
     }
 
@@ -801,7 +801,7 @@ async function forgotPassword(req, res) {
 
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
-        message: genericMessage,
+        message: PASSWORD_RESET_GENERIC_MESSAGE,
       });
     }
 
