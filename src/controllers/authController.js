@@ -850,7 +850,7 @@ async function verifyPasswordResetCode(req, res) {
       });
     }
 
-    // Find the account without revealing its existence in the failure response.
+    // Retrieve the account using its normalized identity.
     const normalizedEmail = normalizeEmail(email);
 
     const user = await User.findOne({
@@ -858,7 +858,44 @@ async function verifyPasswordResetCode(req, res) {
       role,
     });
 
-    if (!user) {
+    // Reject missing accounts and missing, expired or exhausted reset codes.
+    if (
+      !user ||
+      !user.passwordResetCodeHash ||
+      !user.passwordResetCodeIssuedAt ||
+      !user.passwordResetExpiresAt ||
+      user.passwordResetExpiresAt <= new Date() ||
+      user.passwordResetAttempts >= MAX_CODE_ATTEMPTS
+    ) {
+      return res.status(400).json({
+        message: "Invalid or expired verification code.",
+      });
+    }
+
+    // Hash the submitted verification code.
+    const hashedCode = hashVerificationCode(user._id, code);
+
+    // Increment failed attempts only if the original code is still active.
+    if (user.passwordResetCodeHash !== hashedCode) {
+      await User.updateOne(
+        {
+          _id: user._id,
+          passwordResetCodeHash: user.passwordResetCodeHash,
+          passwordResetCodeIssuedAt: user.passwordResetCodeIssuedAt,
+          passwordResetExpiresAt: {
+            $gt: new Date(),
+          },
+          passwordResetAttempts: {
+            $lt: MAX_CODE_ATTEMPTS,
+          },
+        },
+        {
+          $inc: {
+            passwordResetAttempts: 1,
+          },
+        },
+      );
+
       return res.status(400).json({
         message: "Invalid or expired verification code.",
       });
@@ -867,11 +904,12 @@ async function verifyPasswordResetCode(req, res) {
     // Generate a temporary token that authorizes the password reset.
     const resetToken = crypto.randomBytes(32).toString("hex");
 
-    // Verify the code, create reset authorization and invalidate the code atomically.
+    // Atomically consume the original verification code and create reset authorization.
     const verifiedUser = await User.findOneAndUpdate(
       {
         _id: user._id,
-        passwordResetCodeHash: hashVerificationCode(user._id, code),
+        passwordResetCodeHash: hashedCode,
+        passwordResetCodeIssuedAt: user.passwordResetCodeIssuedAt,
         passwordResetExpiresAt: {
           $gt: new Date(),
         },
@@ -893,35 +931,15 @@ async function verifyPasswordResetCode(req, res) {
       },
     );
 
+    // Reject verification if the code was replaced, consumed,
+    // expired or exhausted before the atomic update.
     if (!verifiedUser) {
-      // Increment failed attempts only while a reset code is active and below the attempt limit.
-      await User.updateOne(
-        {
-          _id: user._id,
-          passwordResetCodeHash: {
-            $exists: true,
-            $ne: null,
-          },
-          passwordResetExpiresAt: {
-            $gt: new Date(),
-          },
-          passwordResetAttempts: {
-            $lt: MAX_CODE_ATTEMPTS,
-          },
-        },
-        {
-          $inc: {
-            passwordResetAttempts: 1,
-          },
-        },
-      );
-
       return res.status(400).json({
         message: "Invalid or expired verification code.",
       });
     }
 
-    // Store temporary reset authorization in a separate HTTP-only cookie.
+    // Store temporary reset authorization in an HTTP-only cookie.
     res.cookie("resetToken", resetToken, {
       ...AUTH_COOKIE_OPTIONS,
       maxAge: RESET_TOKEN_TTL_MS,
@@ -931,7 +949,7 @@ async function verifyPasswordResetCode(req, res) {
       message: "Password reset code verified successfully.",
     });
   } catch (err) {
-    console.error(err);
+    console.error("Password reset verification failed:", err.name, err.code);
 
     return res.status(500).json({
       message: "Internal server error.",
@@ -968,9 +986,6 @@ async function resendPasswordResetCode(req, res) {
 
     const normalizedEmail = normalizeEmail(email);
 
-    // Use the same success response for missing accounts and successful resends.
-    const successMessage =
-      "If an account exists with that email, a new password reset code has been sent.";
 
     const user = await User.findOne({
       email: normalizedEmail,
@@ -979,12 +994,17 @@ async function resendPasswordResetCode(req, res) {
 
     if (!user) {
       return res.status(200).json({
-        message: successMessage,
+        message: PASSWORD_RESET_GENERIC_MESSAGE,
       });
     }
 
     // Store a replacement reset code and invalidate previous reset authorization.
     const passwordResetCode = await issuePasswordResetCode(user);
+
+    if(!passwordResetCode){
+      return res.status(200).json({message: PASSWORD_RESET_GENERIC_MESSAGE});
+    }
+  
 
     const info = await sendEmail(
       normalizedEmail,
@@ -1009,7 +1029,7 @@ async function resendPasswordResetCode(req, res) {
 
     if (info.accepted && info.accepted.length > 0) {
       return res.status(200).json({
-        message: successMessage,
+        message: PASSWORD_RESET_GENERIC_MESSAGE,
       });
     }
 
