@@ -450,6 +450,7 @@ async function verifySignupEmail(req, res) {
         {
           _id: pendingUser._id,
           verificationCodeHash: pendingUser.verificationCodeHash,
+          verificationCodeIssuedAt: pendingUser.verificationCodeIssuedAt,
           verificationCodeExpiresAt: { $gt: new Date() },
           verificationAttempts: {
             $lt: MAX_CODE_ATTEMPTS,
@@ -476,6 +477,7 @@ async function verifySignupEmail(req, res) {
           {
             _id: pendingUser._id,
             verificationCodeHash: hashedVerificationCode,
+            verificationCodeIssuedAt: pendingUser.verificationCodeIssuedAt,
             verificationCodeExpiresAt: { $gt: new Date() },
             verificationAttempts: {
               $lt: MAX_CODE_ATTEMPTS,
@@ -1151,6 +1153,7 @@ async function getCurrentUser(req, res) {
         "-passwordResetExpiresAt " +
         "-passwordResetAttempts " +
         "-passwordResetTokenHash " +
+        "-passwordResetCodeIssuedAt " +
         "-passwordResetTokenExpiresAt",
     );
 
