@@ -63,10 +63,12 @@ function setSessionCookie(res, user) {
     {
       id: user._id,
       role: user.role,
+      tokenVersion: user.tokenVersion
     },
     process.env.JWT_SECRET,
     {
       expiresIn: SESSION_TTL_MS / 1000,
+      algorithm: "HS256",
     },
   );
 
@@ -1108,6 +1110,9 @@ async function resetPassword(req, res) {
         $set: {
           password: hashedPassword,
         },
+        $inc: {
+          tokenVersion: 1
+        },
         $unset: {
           passwordResetTokenHash: "",
           passwordResetTokenExpiresAt: "",
@@ -1154,6 +1159,7 @@ async function getCurrentUser(req, res) {
         "-passwordResetAttempts " +
         "-passwordResetTokenHash " +
         "-passwordResetCodeIssuedAt " +
+        "-tokenVersion "+
         "-passwordResetTokenExpiresAt",
     );
 
