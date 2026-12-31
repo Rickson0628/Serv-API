@@ -63,7 +63,7 @@ function setSessionCookie(res, user) {
     {
       id: user._id,
       role: user.role,
-      tokenVersion: user.tokenVersion
+      tokenVersion: user.tokenVersion,
     },
     process.env.JWT_SECRET,
     {
@@ -115,9 +115,7 @@ function getCodeTimestamps() {
   return {
     issuedAt,
     expiresAt: new Date(issuedAt.getTime() + CODE_TTL_MS),
-    cooldownThreshold: new Date(
-      issuedAt.getTime() - CODE_RESEND_COOLDOWN_MS,
-    ),
+    cooldownThreshold: new Date(issuedAt.getTime() - CODE_RESEND_COOLDOWN_MS),
   };
 }
 
@@ -990,7 +988,6 @@ async function resendPasswordResetCode(req, res) {
 
     const normalizedEmail = normalizeEmail(email);
 
-
     const user = await User.findOne({
       email: normalizedEmail,
       role,
@@ -1005,10 +1002,9 @@ async function resendPasswordResetCode(req, res) {
     // Store a replacement reset code and invalidate previous reset authorization.
     const passwordResetCode = await issuePasswordResetCode(user);
 
-    if(!passwordResetCode){
-      return res.status(200).json({message: PASSWORD_RESET_GENERIC_MESSAGE});
+    if (!passwordResetCode) {
+      return res.status(200).json({ message: PASSWORD_RESET_GENERIC_MESSAGE });
     }
-  
 
     const info = await sendEmail(
       normalizedEmail,
@@ -1111,7 +1107,7 @@ async function resetPassword(req, res) {
           password: hashedPassword,
         },
         $inc: {
-          tokenVersion: 1
+          tokenVersion: 1,
         },
         $unset: {
           passwordResetTokenHash: "",
@@ -1128,11 +1124,12 @@ async function resetPassword(req, res) {
       });
     }
 
-    // Remove the temporary reset cookie after the password is successfully changed.
+    // Clear reset authorization and the current browser session.
     res.clearCookie("resetToken", AUTH_COOKIE_OPTIONS);
+    res.clearCookie("sessionToken", AUTH_COOKIE_OPTIONS);
 
     return res.status(200).json({
-      message: "Password changed successfully.",
+      message: "Password changed successfully. Please log in again.",
     });
   } catch (err) {
     console.error(err);
@@ -1159,7 +1156,7 @@ async function getCurrentUser(req, res) {
         "-passwordResetAttempts " +
         "-passwordResetTokenHash " +
         "-passwordResetCodeIssuedAt " +
-        "-tokenVersion "+
+        "-tokenVersion " +
         "-passwordResetTokenExpiresAt",
     );
 
